@@ -1,0 +1,649 @@
+; Kairos P1 protocol programs (prototype "lanes with a memory macro").
+; Each program carries its lane configuration in directives. Pin names:
+; uio0-7 (pins 0-7), uo0-7 (8-15), ui0-7 (16-23), v0-7 (24-31).
+;
+; spi_ctl_m0, spi_ctl_m3, i2c_ctl_fm and uart_rx_tol were written by the
+; benchmark agent for the unchanged Kairos chip (lab/p0_kairos_baseline/
+; programs/p0.pio) and run here without any change to their text. Everything
+; else was written for P1.
+; SPDX-License-Identifier: Apache-2.0
+
+; ---------------------------------------------------------------------------
+; SPI controller with chip select framed by a count, mode 0.
+; SCK = uo5 and CS_N = uo6 (side-set bits 0 and 1), MOSI = uo7, MISO = ui5.
+; TX: first word = number of bits - 1, then one byte per word (bits 31:24).
+; RX: one byte per word (bits 7:0). Four lane ticks per bit. An empty TX FIFO
+; pauses the clock (SCK low) instead of ending the frame, and a full RX FIFO
+; pauses it with SCK high, so a slow host cannot break the chip-select framing.
+.program spi_ctl_m0
+.side_set 2
+.pins out=uo7,1 in=ui5 side=uo5
+.shift out=left autopull=8 in=left autopush=8
+.wrap_target
+    out x, 32          side 2      ; idle: CS high, SCK low; take the bit count
+bitloop:
+    out pins, 1        side 0 [1]  ; CS low, data changes while SCK is low
+    in pins, 1         side 1      ; SCK rises, sample MISO
+    jmp x-- bitloop    side 1
+    nop                side 0 [1]  ; SCK low before CS rises
+.wrap
+
+; The same for mode 3 (SCK idles high; data changes on the falling edge and is
+; sampled on the rising edge).
+.program spi_ctl_m3
+.side_set 2
+.pins out=uo7,1 in=ui5 side=uo5
+.shift out=left autopull=8 in=left autopush=8
+.wrap_target
+    out x, 32          side 3      ; idle: CS high, SCK high
+    nop                side 1 [1]  ; CS low first, SCK still high
+bitloop:
+    out pins, 1        side 0 [1]  ; SCK falls, data changes
+    in pins, 1         side 1      ; SCK rises, sample MISO
+    jmp x-- bitloop    side 1
+.wrap
+
+; ---------------------------------------------------------------------------
+; I2C controller for Fast mode: 5 ticks low and 3 ticks high per bit, lane
+; tick = 1/8 bit. SDA = uio0, SCL = uio1, both open-drain.
+; TX word: [31] START before, [30] STOP after, [29:21] nine bits (data, ack).
+; RX word: the nine sampled bits.
+.program i2c_ctl_fm
+.side_set 1 opt
+.pins out=uio0,1 set=uio0,1 in=uio0 side=uio1
+.shift out=left autopull=11 in=left autopush=9
+next:
+    out x, 1                        ; START flag
+    out y, 1                        ; STOP flag
+    jmp !x bytes
+    set pins, 1        side 1 [2]   ; release SDA and SCL (also a repeated START)
+    wait 1 pin 1                    ; SCL really high
+    set pins, 0               [2]   ; SDA falls while SCL is high: START
+    nop                side 0 [1]
+bytes:
+    set x, 8                        ; nine bits
+bitloop:
+    out pins, 1        side 0 [3]   ; data while SCL is low
+    nop                side 1       ; release SCL
+    wait 1 pin 1                    ; clock stretching
+    in pins, 1                      ; sample SDA
+    jmp x-- bitloop    side 0
+    jmp !y next
+stopseq:
+    set pins, 0        side 0 [3]   ; STOP: SDA low,
+    nop                side 1 [2]   ; SCL high,
+    wait 1 pin 1
+    set pins, 1               [4]   ; then SDA high (and the bus-free time)
+    jmp next
+
+; ---------------------------------------------------------------------------
+; UART receiver, 8N1, 8 lane ticks per bit: the official uart_rx.pio with the
+; eighth data bit unrolled, so that the lane is ready for the next start bit
+; from 9.625 bit times. A character with a bad stop bit is dropped.
+.program uart_rx_tol
+start:
+    wait 0 pin 0            ; start bit
+    set x, 6 [10]           ; to the middle of data bit 0
+bitloop:
+    in pins, 1
+    jmp x-- bitloop [6]
+    in pins, 1 [6]          ; data bit 7
+    jmp pin good_stop       ; stop bit at 9.375 bit times
+    wait 1 pin 0            ; framing error or break: wait for idle, drop
+    jmp start
+good_stop:
+    push
+
+; ---------------------------------------------------------------------------
+; SPI target (the chip is the peripheral), mode 0, MSB first, any length.
+; CS_N = ui3 (the JMP pin), SCK = ui4, MOSI = ui5 (IN pin 0), MISO = uio3,
+; driven only while selected. Run the lane at the full clock.
+;
+; Logic cell 0 must make v0 = SCK OR CS_N and cell 1 must make v1 = SCK AND NOT
+; CS_N, so that one WAIT ends on a clock edge or on deselection.
+;
+; Reply bytes come from the TX FIFO, one per word (bits 31:24); with nothing
+; queued the reply is 0x00. Received bytes are pushed one per word (bits 7:0).
+; Both FIFOs are meant to be served by the lane's DMA channels, so the host
+; never has to keep up with the bus.
+;
+; The R4 "prefetch" fault of the old spi_target is fixed: the next reply bit
+; is SHOWN with `mov pins, ::osr`, which does not shift, and is consumed only
+; after the controller has clocked it. A reply byte that was fetched but never
+; clocked (y = 0) therefore stays in the OSR for the next transaction. A byte
+; cut short by deselection is dropped in both directions.
+.program spi_tgt
+.pins in=ui5 out=uio3,1 set=uio3,1 jmp=ui3
+.shift in=left autopush=8 out=left pull=8
+desel:
+    set pindirs, 0              ; release MISO at once
+    mov isr, null               ; drop a partly received byte
+    jmp !y entry                ; y = 0: a real reply byte was not started, keep it
+    out null, 32                ; otherwise drop the rest of it (the OSR is now empty)
+public entry:
+    set pindirs, 0
+    wait 1 jmppin
+    wait 0 jmppin               ; CS_N falls: selected
+    jmp !osre first             ; a reply byte kept from the last transaction
+    jmp txempty first0          ; nothing queued: reply 0x00
+    pull noblock
+first:
+    mov pins, ::osr             ; show the first bit (OSR bit 31) without shifting
+    set pindirs, 1
+    set y, 0                    ; a real byte, not started yet
+    jmp bit
+first0:
+    mov osr, null
+    mov pins, ::osr
+    set pindirs, 1
+    set y, 1                    ; a filler byte is never kept
+bit:
+    wait 1 gpio 24              ; v0: SCK rises, or deselected
+    jmp pin desel
+    in pins, 1                  ; sample MOSI
+    set y, 1                    ; this reply byte has been started
+    wait 0 gpio 25              ; v1: SCK falls, or deselected
+    jmp pin desel
+    out null, 1                 ; the bit has been clocked: consume it
+    mov pins, ::osr             ; show the next one
+    jmp !osre bit
+    jmp txempty fill            ; byte boundary: next reply byte, or 0x00
+    pull noblock
+    mov pins, ::osr
+    set y, 0
+    jmp bit
+fill:
+    mov osr, null
+    mov pins, ::osr
+    jmp bit
+
+; ---------------------------------------------------------------------------
+; I2C target. SDA = uio0 (IN pin 0, the JMP pin, OUT and SET pin), SCL = uio1
+; (IN pin 1); both pins configured open-drain with the output enabled, so
+; writing 0 pulls a line low and writing 1 lets it go. Run the lane at the
+; full clock. MATCH = own 7-bit address, MASK = 0x7F.
+;
+; START is recognised with the edge unit: it flags a falling edge on SDA; the
+; program clears the flag just after SCL rises and looks at it when SCL falls,
+; so a flag seen then means SDA fell while SCL was high. A STOP needs no
+; action: the lane simply waits for the next START. A START (or STOP) in the
+; middle of a byte re-frames; the partial byte is dropped.
+;
+; Writes to the chip: each byte is pushed to the RX FIFO (bits 7:0).
+; Reads: bytes come from the TX FIFO, one per word (bits 31:24), fetched only
+; after the controller has acknowledged the byte before, so nothing queued is
+; ever lost; when the FIFO is empty the chip sends 0xFF.
+.program i2c_tgt
+.pins in=uio0 out=uio0,1 set=uio0,1 jmp=uio0
+.shift in=left out=left pull=8
+.edge pin=uio0 mode=fall
+.match value=0x50 mask=0x7F
+public entry:
+    mov x, ~null                ; what a `pull noblock` loads when nothing is queued
+idle:                           ; ignore the bus until a START
+    wait 1 pin 1
+    jmp edge idle1              ; forget SDA changes made while SCL was low
+idle1:
+    wait 0 pin 1
+    jmp edge start
+    jmp idle
+start:
+    mov isr, null
+    set pins, 1                 ; make sure SDA is released
+    set y, 6                    ; seven address bits
+abit:
+    wait 1 pin 1
+    jmp edge abit1
+abit1:
+    in pins, 1
+    wait 0 pin 1
+    jmp edge start              ; a START inside the address
+    jmp y-- abit
+    wait 1 pin 1                ; the R/W bit
+    jmp edge rw1
+rw1:
+    jmp !match idle             ; not our address: stay silent
+    jmp pin rd                  ; SDA high: the controller reads
+    wait 0 pin 1
+    jmp edge start
+    mov isr, null
+wack:
+    set pins, 0                 ; ACK: SDA low for the ninth clock
+    wait 1 pin 1
+    wait 0 pin 1
+    set pins, 1
+    set y, 7
+wbit:
+    wait 1 pin 1
+    jmp edge wbit1
+wbit1:
+    in pins, 1
+    wait 0 pin 1
+    jmp edge start              ; START or STOP+START inside a byte
+    jmp y-- wbit
+    push noblock                ; a whole byte
+    jmp wack
+rd:
+    wait 0 pin 1
+    jmp edge start
+    set pins, 0                 ; ACK the address
+    wait 1 pin 1
+    wait 0 pin 1
+rbyte:
+    pull noblock                ; next byte, or 0xFF
+    set y, 7
+rbit:
+    out pins, 1                 ; data bit while SCL is low
+    wait 1 pin 1
+    wait 0 pin 1
+    jmp y-- rbit
+    set pins, 1                 ; release SDA for the controller's ACK
+    wait 1 pin 1
+    jmp pin idle                ; NACK: the read is over
+    wait 0 pin 1
+    jmp rbyte
+
+; ---------------------------------------------------------------------------
+; Full-duplex UART (8N1) in ONE lane. TX = uo4 (OUT pin), RX = ui3 (IN pin 0
+; and the JMP pin). The lane runs a fixed 12-tick loop, K loops per bit
+; (K = 8: lane tick = 96 x baud). In every loop it spends six ticks on the
+; transmitter and six on the receiver, whatever they do, so the transmit bit
+; time is exactly 12 x K ticks and the receiver samples on a 1/K-bit grid.
+;   X counts loops to the next transmit bit, Y loops to the next receive sample.
+;   TX word: bits 9:0 = {1, data, 0} (start bit first). Pull threshold 10.
+;   RX word: nine samples, data in bits 30:23, stop bit in bit 31.
+; The loop exists twice: `idle` while the receiver waits for a start bit and
+; `act` while it is inside a character.
+.program uart_duplex
+.pins out=uo4,1 in=ui3 jmp=ui3
+.shift out=right pull=10 in=right push=9
+.define K 8
+.define YSTART 10               ; first sample 1.5 bits after the start edge: 1.5 K - 1.5, rounded down
+idle:                           ; ---- transmitter, 6 ticks ----
+    jmp x-- i_w                 ; t0: not time for a bit yet
+    set x, K - 1                ; t1
+    jmp !osre i_b               ; t2: bits left in this character
+    jmp txempty i_n             ; t3: nothing to send
+    pull noblock                ; t4: next character
+i_o:
+    out pins, 1                 ; t5: the bit
+i_rx:                           ; ---- receiver waiting for a start bit, 6 ticks ----
+    jmp pin i_h                 ; r0: line high: still idle
+    set y, YSTART               ; r1: start bit
+    jmp act [3]                 ; r2-r5
+i_h:
+    jmp idle [4]                ; r1-r5
+i_w:
+    jmp i_rx [4]                ; t1-t5
+i_b:
+    jmp i_o [1]                 ; t3-t4
+i_n:
+    jmp i_rx [1]                ; t4-t5
+act:                            ; ---- transmitter, 6 ticks (same as above) ----
+    jmp x-- a_w
+    set x, K - 1
+    jmp !osre a_b
+    jmp txempty a_n
+    pull noblock
+a_o:
+    out pins, 1
+a_rx:                           ; ---- receiver inside a character, 6 ticks ----
+    jmp y-- a_h                 ; r0: not time for a sample yet
+    in pins, 1                  ; r1: sample
+    set y, K - 1                ; r2
+    jmp !isrfull a_m            ; r3: more bits to come
+    push noblock                ; r4: eight data bits and the stop bit
+    jmp idle                    ; r5: wait for the next start bit
+a_h:
+    jmp act [4]                 ; r1-r5
+a_m:
+    jmp act [1]                 ; r4-r5
+a_w:
+    jmp a_rx [4]
+a_b:
+    jmp a_o [1]
+a_n:
+    jmp a_rx [1]
+
+; ---------------------------------------------------------------------------
+; 10BASE-T transmitter that makes the preamble, the start delimiter and the
+; frame check sequence on-chip. TD+ = uo0, TD- = uo1. Lane tick = half a bit
+; (clkdiv 3 at 60 MHz, or 2.5 with .ddr at 50 MHz).
+; TX stream: the number of data bits minus 2, then the frame (destination ..
+; payload) in 32-bit words, first byte in bits 7:0. The stream is meant to
+; come from the data buffer through the lane's DMA channel, so the host is
+; not in the timing path; a full frame is one buffer write and one DMA word.
+; (The preamble by `set pins` pairs and the unrolled last iterations are the
+; benchmark agent's eth_tx_fcs for the unchanged Kairos; text unchanged.)
+.program eth_tx_fcs
+.pins out=uo0,2 set=uo0,2
+.shift out=right autopull=32
+.join tx
+.coder man=ieee
+.crc width=32 poly=0x04C11DB7 refout xorout
+.wrap_target
+    out x, 32               ; data bits - 2 (waits here between frames)
+    mov crc, ~null          ; CRC-32 starts at all ones
+    set y, 29
+    set pins, 2             ; first half of the first preamble bit (low)
+pre:
+    set pins, 1 [1]
+    set pins, 2
+    jmp y-- pre             ; 30 times
+    set pins, 1 [1]         ; the 31st pair, unrolled,
+    set pins, 2
+    set y, 31               ; so that the FCS bit count is loaded for free
+    set pins, 1             ; the delimiter ends 1, 1
+    set pins, 2
+    set pins, 1
+bitloop:
+    out pins, 1 man crc
+    jmp x-- bitloop
+    out pins, 1 man crc     ; last data bit
+    mov osr, crc            ; FCS: complemented, x^31 term first
+fcs:
+    out pins, 1 man
+    jmp y-- fcs
+    set pins, 1 [3]         ; end of frame: TD+ high for two bit times
+    set pins, 0             ; idle
+.wrap
+
+; ---------------------------------------------------------------------------
+; 10BASE-T receiver: finds the start delimiter, strips the preamble and checks
+; the frame check sequence on-chip. RD = ui4, lane at the full clock; the
+; hardware Manchester decoder recovers the bits (set `mant` to the bit time
+; in half clock cycles: 12 at 60 MHz).
+; Hunt: shift bits until the last eight are 0xD5; "mov isr, isr" keeps the
+; autopush counter at zero meanwhile. Then the data bits are pushed 32 at a
+; time with the CRC running. A bit that does not arrive within the timeout
+; ends the frame: the lane pushes the partial word, the number of bits, and
+; all-ones if the CRC residue is right or zero if it is not, and raises IRQ 1.
+; A carrier that ends before a delimiter (for example the idle pulse that
+; closes every frame) leaves no record: X tells the two cases apart.
+; With the RX DMA channel in ring mode the records collect in the data buffer.
+.program eth_rx_fcs
+.pins in=ui4
+.coder manrx mant=12
+.shift in=right autopush=32
+.crc width=32 poly=0x04C11DB7 check=0xC704DD7B
+.match value=0xD5000000 mask=0xFF000000
+.timeout ticks=9 vector=eof
+start:
+    set x, 0                ; hunting
+    mov isr, null
+    wait !manidle
+hunt:
+    in pins, 1 man timeout
+    mov isr, isr
+    jmp !match hunt
+    mov crc, ~null
+    mov isr, null
+    mov y, ~null
+    set x, 1                ; inside a frame
+bitloop:
+    in pins, 1 man crc timeout
+    jmp y-- bitloop
+eof:
+    jmp !x start            ; no delimiter was seen: nothing to report
+    push                    ; the partial word
+    mov isr, ~y             ; the number of bits
+    push
+    jmp crcok ok
+    mov isr, null
+    jmp st
+ok:
+    mov isr, ~null
+st:
+    push
+    irq set 1
+    jmp start
+
+; ===========================================================================
+; USB low-speed DEVICE in three lanes that talk through virtual pins and IRQs:
+;
+;   usb_phy_rx (clock/4, ten ticks per bit)  recovers the bit clock, undoes NRZI
+;       and bit stuffing, and hands every data bit to the next lane on virtual
+;       pin v4 with a one-tick strobe on v5;
+;   usb_dev (full clock)  parses packets from those clean bits: PID dispatch by
+;       a jump table, token match, CRC16 check, delivery of the payload, and
+;       the decision to answer;
+;   usb_dev_tx (clock/10, four ticks per bit)  sends ACK, or DATA1 with a CRC16
+;       it computes itself, with NRZI, bit stuffing and the end-of-packet.
+;
+; Pins: D+ = uio4, D- = uio5. Logic cell 0 must make v0 = NOT (D+ OR D-)
+; (SE0) and cell 1 must make v1 = v5 OR v0 (bit strobe, or end of packet).
+; IRQ 4 = "send ACK", IRQ 5 = "an IN token for us arrived".
+; ===========================================================================
+
+; ---------------------------------------------------------------------------
+; Bit-level receiver. D+ is IN pin 0. Every transition on D+ re-times the next
+; sample; a bit without a transition ends the WAIT by its timeout, which
+; resumes at smp. If the transition shows up just after the timeout (a slow
+; sender), the next WAIT starts one tick later. A stuff bit is consumed but
+; not passed on.
+.program usb_phy_rx
+.side_set 1 opt
+.pins in=uio4 jmp=v0 out=v4,1 side=v5
+.clkdiv 4
+.shift in=left
+.coder run=6 mode=ones
+.edge pin=uio4 mode=both
+.timeout ticks=4 vector=smp
+start:
+    mov coder, null    side 0   ; NRZI reference level J, run counter cleared
+    wait 1 pin 0 [1]            ; a packet starts with K: D+ rises
+.wrap_target
+smp:
+    jmp pin eop                 ; SE0: end of packet
+    jmp stuffdue sb             ; the next bit is a stuff bit
+    in pins, 1 nrzi stuff       ; sample at the bit centre
+    mov pins, isr      side 1   ; the bit on v4, strobe high
+clr:
+    jmp edge late      side 0   ; strobe low
+wt:
+    wait edge timeout [1]       ; the next transition re-times the next sample
+.wrap
+late:                           ; an edge arrived just after the timeout had taken
+    jmp wt                      ; the sample: the sender is slow and we are early,
+                                ; so lose one tick (this keeps a slow sender in step)
+sb:
+    in pins, 1 nrzi stuff       ; drop the stuff bit
+    jmp clr
+eop:
+    wait 0 jmppin               ; SE0 is over
+    jmp start
+
+; ---------------------------------------------------------------------------
+; Packet parser and protocol decisions. IN pin 0 = v4 (the bit), JMP pin = v0
+; (SE0); `wait 1 gpio 25` waits for v1 = strobe OR SE0. The program must be
+; loaded at address 0: after SYNC and the first four PID bits the ISR holds
+; 0x10 + (those four bits, first one highest), and `mov pc, isr` jumps into
+; the table at addresses 16-31.
+;   MATCH = the 16 token bits after the PID (address, endpoint, CRC5), first
+;   bit highest; MASK = 0xFFFF. A token that differs in any bit, CRC5 bits
+;   included, is not ours.
+;   X = 1 after a SETUP or OUT token for us: the next DATA packet is taken.
+; RX FIFO: the bytes of an accepted DATA packet (bits 7:0, first bit highest),
+; its two CRC bytes, then 0xFFFFFFFF if the CRC16 was right (and IRQ 4 is
+; raised: ACK) or 0xFFFFFFFE if it was not (no answer).
+.program usb_dev
+.origin 0
+.pins in=v4 jmp=v0
+.shift in=left
+.crc width=16 poly=0x8005 check=0x800d
+.match value=0 mask=0xFFFF
+public entry:
+    set x, 0
+pkt:
+    mov isr, null
+    set y, 11                   ; SYNC and the first half of the PID
+hbit:
+    wait 1 gpio 25
+    jmp pin runt
+    in pins, 1
+    wait 0 gpio 25
+    jmp y-- hbit
+    mov pc, isr                 ; dispatch on the packet type
+runt:
+skip:                           ; not for us: wait for the end of the packet
+    wait 1 jmppin
+gap:
+    wait 0 jmppin
+    jmp pkt
+    nop
+    nop
+    nop
+    nop                         ; (padding up to address 16)
+    jmp skip                    ; 16
+    jmp skip
+    jmp skip
+    jmp skip
+    jmp skip                    ; 20  ACK from the host
+    jmp skip                    ; 21  NAK
+    jmp skip
+    jmp skip                    ; 23  STALL
+    jmp tok                     ; 24  OUT
+    jmp intok                   ; 25  IN
+    jmp skip
+    jmp tok                     ; 27  SETUP
+    jmp dat                     ; 28  DATA0
+    jmp dat                     ; 29  DATA1
+    jmp skip
+    jmp skip                    ; 31
+tok:
+    set x, 0
+    set y, 19                   ; rest of the PID, then address, endpoint, CRC5
+tbit:
+    wait 1 gpio 25
+    jmp pin gap
+    in pins, 1
+    wait 0 gpio 25
+    jmp y-- tbit
+    jmp !match skip             ; another device's token, or a damaged one
+    set x, 1                    ; armed: take the DATA packet that follows
+    jmp skip
+intok:
+    set x, 0
+    set y, 19
+ibit:
+    wait 1 gpio 25
+    jmp pin gap
+    in pins, 1
+    wait 0 gpio 25
+    jmp y-- ibit
+    jmp !match skip
+    wait 1 jmppin
+    wait 0 jmppin               ; the token's end-of-packet is over:
+    irq set 5                   ; the transmitter answers
+    jmp pkt
+dat:
+    jmp !x skip                 ; no token for us came before it
+    set x, 0
+    set y, 3                    ; second half of the PID
+pbit:
+    wait 1 gpio 25
+    jmp pin gap
+    wait 0 gpio 25
+    jmp y-- pbit
+    mov crc, ~null
+dbyte:
+    mov isr, null
+    set y, 7
+dbit:
+    wait 1 gpio 25
+    jmp pin deop
+    in pins, 1 crc
+    wait 0 gpio 25
+    jmp y-- dbit
+    push noblock                ; one byte
+    jmp dbyte
+deop:
+    mov isr, ~null
+    jmp crcok good
+    in null, 1                  ; 0xFFFFFFFE: CRC16 wrong
+    push noblock
+    jmp gap
+good:
+    push noblock                ; 0xFFFFFFFF: packet accepted
+    wait 0 jmppin               ; end-of-packet over:
+    irq set 4                   ; acknowledge
+    jmp pkt
+
+; ---------------------------------------------------------------------------
+; Transmitter of the device's answers. D+ = uio4, D- = uio5 (the coder writes
+; the line value and its complement). Four lane ticks per bit.
+;   MATCH = 0xD280 (SYNC, ACK), MASK = 0x4B80 (SYNC, DATA1), CHECK = 0x5A80
+;   (SYNC, NAK): the constant parts of the packets, first bit lowest.
+;   TX FIFO: payload bits - 2, then the payload, first bit in bit 0.
+; On IRQ 4 it sends ACK. On IRQ 5 it sends DATA1 + payload + CRC16 if a
+; payload is queued, else NAK. The answer starts about three bit times after
+; the end of the host's packet (allowed: 2 to 6.5).
+.program usb_dev_tx
+.pins out=uio4,2 set=uio4,2
+.clkdiv 10
+.shift out=right
+.coder run=6 mode=ones
+.crc width=16 poly=0x8005 refout xorout
+.match value=0xD280 mask=0x4B80
+idle:
+    jmp irq4 ack
+    jmp !irq5 idle
+    irq clear 5
+    jmp txempty nak             ; nothing queued for the host
+    pull noblock
+    mov y, osr                  ; payload bits - 2
+    mov crc, ~null
+    mov osr, mask               ; SYNC and the DATA1 PID
+    set x, 14
+    mov coder, null             ; NRZI level J, stuffing run cleared
+    set pins, 2                 ; J: D+ low, D- high
+    set pindirs, 3
+hbit:
+    out pins, 1 nrzi stuff [1]  ; 15 header bits (no stuff bit can fall here)
+    jmp x-- hbit [1]
+    out pins, 1 nrzi stuff [1]  ; the 16th
+    pull noblock [1]            ; first payload word
+pbit:
+    jmp stuffdue psb
+    out pins, 1 nrzi stuff crc
+    pull ifempty noblock        ; next payload word every 32 bits
+    jmp y-- pbit
+plast:
+    jmp stuffdue plsb
+    out pins, 1 nrzi stuff crc  ; last payload bit
+    mov osr, crc                ; CRC16, complemented, x^15 term first
+    set x, 15
+cbit:
+    jmp stuffdue csb
+    out pins, 1 nrzi stuff
+    jmp x-- cbit [1]
+    jmp stuffdue tsb            ; a stuff bit after the last bit
+eop:
+    set pins, 0 [7]             ; end of packet: SE0 for two bits,
+    set pins, 2 [3]             ; J for one bit,
+    set pindirs, 0              ; then release the bus
+    jmp idle
+psb:
+    out pins, 1 nrzi stuff [1]  ; a stuff bit takes no data and no CRC
+    jmp pbit
+plsb:
+    out pins, 1 nrzi stuff [1]
+    jmp plast
+csb:
+    out pins, 1 nrzi stuff [1]
+    jmp cbit
+tsb:
+    out pins, 1 nrzi stuff [2]
+    jmp eop
+ack:
+    irq clear 4 [3]
+    mov osr, match              ; SYNC and the ACK PID
+    jmp short
+nak:
+    mov osr, check [3]          ; SYNC and the NAK PID
+short:
+    set x, 15
+    mov coder, null
+    set pins, 2
+    set pindirs, 3
+    jmp cbit

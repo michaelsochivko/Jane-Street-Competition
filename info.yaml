@@ -1,0 +1,62 @@
+# Tiny Tapeout project information
+project:
+  title:        "Undetermined Title"
+  author:       "Michael Sochivko"
+  discord:      "yellow.mp4"      
+  description:  ""
+  language:     "Verilog"
+  clock_hz:     50000000
+
+  # How many tiles your design occupies? A single tile is about 202x155 uM.
+  tiles: "8x4"          # Valid values: 1x1, 1x2, 2x2, 3x2, 4x2, 6x2, 8x2, 3x4, 4x4, 5x4, 6x4 or 8x4
+
+  # Your top module name must start with "tt_um_". Make it unique by including your github username:
+  top_module:  "tt_um_kairos_p4"
+
+  # List your project's source files here.
+  # Source files must be in ./src and you must list each source file separately, one per line.
+  source_files:
+    - "project.v"
+    - "kairos_core.v"
+    - "kairos_lane.v"
+    - "kairos_mem.v"
+    - "host_spi.v"
+    - "rv_core.v"
+    - "sram_bb.v"
+
+# The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
+# This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
+# Engine pin numbers are in brackets: lanes, the core and logic cells use them.
+pinout:
+  # Inputs
+  ui[0]: "Host SPI CS_N [16]"
+  ui[1]: "Host SPI SCK [17]"
+  ui[2]: "Host SPI MOSI [18]"
+  ui[3]: "Input [19]"
+  ui[4]: "Input [20]"
+  ui[5]: "Input [21]"
+  ui[6]: "Input [22]"
+  ui[7]: "Input [23]"
+
+  # Outputs
+  uo[0]: "Output [8]"
+  uo[1]: "Output [9]"
+  uo[2]: "Output [10]"
+  uo[3]: "Host SPI MISO / interrupt [11]"
+  uo[4]: "Output [12]"
+  uo[5]: "Output [13]"
+  uo[6]: "Output [14]"
+  uo[7]: "Output [15]"
+
+  # Bidirectional pins
+  uio[0]: "I/O [0]"
+  uio[1]: "I/O [1]"
+  uio[2]: "I/O [2]"
+  uio[3]: "I/O [3]"
+  uio[4]: "I/O [4]"
+  uio[5]: "I/O [5]"
+  uio[6]: "I/O [6]"
+  uio[7]: "I/O [7]"
+
+# Do not change!
+yaml_version: 6

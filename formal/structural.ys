@@ -1,0 +1,11 @@
+# Structural checks on the whole chip: no combinational loops (whatever the
+# logic cells are set to, since their inputs come only from flip-flops), no
+# latches, no undriven or multiply driven nets.
+read_verilog -sv ../src/project.v ../src/kairos_core.v ../src/kairos_lane.v ../src/kairos_mem.v ../src/host_spi.v ../src/rv_core.v
+hierarchy -check -top tt_um_kairos_p4
+proc
+flatten
+opt_clean
+select -assert-none t:$dlatch t:$adlatch t:$dlatchsr t:$_DLATCH_*
+check -assert -noinit
+stat -width

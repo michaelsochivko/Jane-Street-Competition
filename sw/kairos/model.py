@@ -1,0 +1,1194 @@
+"""Cycle-accurate reference model of the Kairos P4 chip (two lanes, one RV32E
+core, shared pins): the executable spec.
+
+USER_GUIDE.md describes the behaviour in words; this file pins it down. The
+RTL (src/kairos_core.v) is checked against it cycle by cycle (test/diff).
+
+What the chip is:
+  * two lanes (PIO-compatible state machines with extensions), each with a
+    private program store of 256 x 32-bit words read synchronously (Lane.ir
+    is the memory's output register). Lane 0 has a FIFO of 4 + 4 words and
+    every extension unit; lane 1 has 2 + 2 words, the line coder and timeouts
+    only (LANE_CFG);
+    a unit a lane does not have keeps its reset state and ignores writes;
+  * one RV32E core (rv/model.py) with 512 x 32 bits of memory. It reads the
+    same 32 pins as the lanes, writes the same output word, pops and pushes
+    the lanes' FIFOs through ports and sees FIFO and IRQ flags;
+  * pin priority inside one clock: lane 0, lane 1, core, logic cells (the
+    later writer wins);
+  * the host reaches the core's memory while the core runs: a request waits
+    until a clock in which the core does not use the memory port;
+  * pad outputs come from toggle flip-flops (pad0 = first-half value);
+  * logic cells are always registered;
+  * the OUT, SET and side-set pin masks are registers written by the host.
+
+Conventions (identical in the RTL):
+  * cycle() is one clock period followed by its rising edge. Everything a
+    lane does in a cycle is based on the state at the start of the cycle.
+  * TIME counts half-cycles. During a cycle TIME == T; the pin writes made
+    in that cycle land at T+2 (or T+3 when the write is half-cycle late).
+  * During a cycle with TIME == T the synchronised samples are
+    p2 = pad(T-2) (rising-edge sample) and n3 = pad(T-3) (falling edge).
+"""
+
+M32 = 0xFFFFFFFF
+NLANES = 2
+PMEM_WORDS = 256        # program words per lane
+MEM_WORDS = 512         # words of the core's memory
+NCELL = 2
+ID_VALUE = 0x4B414952   # "KAIR"
+VERSION = 0x00040000
+# What each lane has: lh = log2 of the FIFO words per direction, then the optional units.
+LANE_CFG = [dict(lh=2, crc=1, edge=1, slot=1, manrx=1, match=1),
+            dict(lh=1, crc=0, edge=0, slot=0, manrx=0, match=0)]
+PINMASK = 0xFF00FFFF    # pins a lane can write: 0-15 (pads) and 24-31 (virtual)
+
+R_ID, R_CTRL, R_FSTAT, R_FDEBUG, R_FLEVEL, R_IRQ, R_IRQ_FORCE, R_INTE = range(8)
+R_TIME, R_PADS_IN, R_PADS_OUT, R_PADS_OE, R_VERSION, R_CSTAT = 8, 9, 10, 11, 12, 13
+R_PINCFG, R_CELL, R_LANE, LANE_STRIDE, R_IMEM, R_MEM = 0x010, 0x020, 0x040, 0x20, 0x100, 0x400
+CTRL_CORE = 4           # CTRL bit 2: the core runs
+# CSTAT: [0] run [1] halted [2] illegal instruction [3] LATE [4] MEMERR (write 1 to clear)
+#        [5] a host memory access is waiting [6] the read-ahead word is there [24:16] pc (word)
+CS_RUN, CS_HALTED, CS_ILLEGAL, CS_LATE, CS_MEMERR, CS_PENDING, CS_RDVALID = 1, 2, 4, 8, 16, 32, 64
+
+L_TXF, L_RXF, L_CLKDIV, L_EXECCTRL, L_SHIFTCTRL, L_ADDR, L_INSTR, L_PINCTRL = range(8)
+L_XCTRL, L_STATUS, L_X, L_Y, L_ISR, L_OSR, L_EDGE = range(8, 15)
+L_CRC, L_POLY, L_CRCCFG, L_CHECK, L_MASK, L_MATCH, L_TMO, L_ALARM, L_CODER, L_CODERCFG = \
+    range(0x10, 0x1A)
+L_OUTMASK, L_SETMASK, L_SSMASK = 0x1A, 0x1B, 0x1C
+
+# condition codes
+C_PIO, C_XEQY, C_XLTY, C_MATCH, C_CRCOK, C_NEXTBIT, C_TXEMPTY, C_RXFULL = range(8)
+C_ISRFULL, C_STUFFDUE, C_ALARM, C_TIMEOUT, C_STUFFERR, C_BITERR, C_MANIDLE, C_EDGE = range(8, 16)
+C_IRQ0, C_PIN0 = 16, 24
+
+
+def rev32(v):
+    return int(f"{v & M32:032b}"[::-1], 2)
+
+
+def rotl(v, n):
+    n &= 31
+    v &= M32
+    return ((v << n) | (v >> (32 - n))) & M32 if n else v
+
+
+def sx32(v):
+    v &= M32
+    return v - (1 << 32) if v >> 31 else v
+
+
+def nmask(n):
+    return M32 if n >= 32 else (1 << n) - 1
+
+
+from .rv.model import Core as RvCore  # noqa: E402
+
+
+class Lane:
+    def __init__(self, chip, n, feat=None):
+        self.chip, self.n, self.bank = chip, n, n
+        self.feat = dict(feat if feat is not None else LANE_CFG[n])
+        self.fifo_h = 1 << self.feat["lh"]          # FIFO words per direction
+        # registers that do not exist in this lane: they keep their reset values
+        self.absent = set()
+        if not self.feat["crc"]:
+            self.absent |= {"crc", "check", "poly", "crccfg"}
+        if not self.feat["match"]:
+            self.absent |= {"mask", "match"}
+        if not self.feat["slot"]:
+            self.absent |= {"alarm"}
+        self.tx, self.rx = [], []
+        self.reset()
+
+    def reset(self):
+        self.clkdiv, self.execctrl, self.shiftctrl, self.pinctrl = 1 << 16, 31 << 12, 3 << 18, 5 << 26
+        self.xctrl = 0
+        self.outmask = self.setmask = self.ssmask = 0
+        self.ir, self.fetch_busy = 0, True
+        self.crc, self.poly, self.crccfg, self.check = 0, 0, 31, 0
+        self.mask, self.match, self.tmo, self.alarm = M32, 0, 0, 0
+        self.coder, self.codercfg = 0, 6
+        self.pc, self.x, self.y, self.isr, self.osr, self.isc, self.osc = 0, 0, 0, 0, 0, 0, 32
+        self.delay, self.exec_pending, self.exec_instr = 0, False, 0
+        self.stalled, self.irq_waiting = False, False
+        self.tmo_active, self.tmo_cnt, self.epc = False, 0, 0
+        self.f_tmo = self.f_stuff = self.f_bp = self.f_late = self.f_edge = self.f_manovf = False
+        self.edge_pol, self.edge_ts, self.edge_prev = 0, 0, 0
+        self.bp_skip = False
+        self.div_ctr, self.div_frac = 0, 0
+        self.slot_valid, self.slot_set, self.slot_val, self.slot_dir = False, False, 0, False
+        self.man_t, self.man_prev, self.man_lock, self.man_buf = 0, 0, False, []
+        self.tx, self.rx = [], []
+
+    def restart(self):
+        self.isr, self.osr, self.isc, self.osc, self.delay = 0, 0, 0, 32, 0
+        self.exec_pending = self.stalled = self.irq_waiting = self.tmo_active = False
+        self.slot_valid = False
+        self.coder &= ~(1 << 13)
+
+    # ---- fields -------------------------------------------------------------------
+    def caps(self):
+        jrx, jtx = self.shiftctrl >> 31 & 1, self.shiftctrl >> 30 & 1
+        h = self.fifo_h
+        if jtx and not jrx:
+            return 2 * h, 0
+        if jrx and not jtx:
+            return 0, 2 * h
+        return h, h
+
+    def thresh(self, pull):
+        t = (self.shiftctrl >> (25 if pull else 20)) & 0x1F
+        return t or 32
+
+    def crc_mask(self):
+        return (M32 << (31 - (self.crccfg & 0x1F))) & M32
+
+    def crc_out(self):
+        v = self.crc
+        if self.crccfg >> 6 & 1:
+            v ^= self.crc_mask()
+        return rev32(v) if self.crccfg >> 5 & 1 else v
+
+    def crc_next(self, crc, bit):
+        fb = (crc >> 31 & 1) ^ (bit & 1)
+        crc = (crc << 1) & M32
+        if fb:
+            crc ^= self.poly
+        return crc & self.crc_mask()
+
+    def run_len(self):
+        return self.codercfg & 7 or 8
+
+    def flags(self):
+        return (self.f_tmo | self.f_stuff << 1 | self.f_bp << 2 | self.f_edge << 3 |
+                self.edge_pol << 4 | self.f_late << 5 | self.slot_valid << 6 | (not self.man_lock) << 7)
+
+    def status_word(self):
+        return (self.stalled | self.f_tmo << 1 | self.f_stuff << 2 | self.f_bp << 3 |
+                self.exec_pending << 4 | self.f_late << 5 | self.f_edge << 6 | self.edge_pol << 7 |
+                self.slot_valid << 8 | self.f_manovf << 9 | self.fetch_busy << 11 |
+                self.isc << 16 | self.osc << 24)
+
+    def tmo_vector(self):
+        return self.xctrl & 0xFF
+
+    def wrap(self):
+        """(top, bottom) as 8-bit addresses."""
+        e = self.execctrl
+        return (e >> 12 & 0x1F) | (e >> 20 & 7) << 5, (e >> 7 & 0x1F) | (e >> 17 & 7) << 5
+
+    # ---- one tick ----------------------------------------------------------------------
+    def tick(self, v, eff):
+        """One lane tick. v: start-of-cycle view. eff: effects on shared state."""
+        if self.coder >> 13 & 1:                       # Manchester second half
+            val = self.coder >> 14 & 1
+            eff["man"] = (self.outmask, rotl(val | (val ^ 1) << 1, self.pinctrl & 0x1F) & self.outmask)
+            self.coder &= ~(1 << 13)
+        if self.delay:
+            self.delay -= 1
+            self._bg_refill(eff, None)
+            return
+        from_exec = self.exec_pending
+        if (not from_exec and self.xctrl >> 16 & 1 and self.pc == (self.xctrl >> 8 & 0xFF)
+                and not self.bp_skip and not v["step"]):
+            eff["halt"] = True
+            self.f_bp = True
+            return
+        instr = self.exec_instr if from_exec else self.ir
+        E, op, ds, arg = instr >> 16 & 0xFF, instr >> 13 & 7, instr >> 8 & 0x1F, instr & 0xFF
+        F = instr >> 24 & 0xFF
+        sscount, side_en = self.pinctrl >> 29 & 7, self.execctrl >> 30 & 1
+        delay = ds
+        if sscount:
+            ssf = ds >> (5 - sscount)
+            delay = ds & ((1 << (5 - sscount)) - 1)
+            on, val, nss = (ssf >> (sscount - 1) & 1, ssf & ((1 << (sscount - 1)) - 1), sscount - 1) \
+                if side_en else (1, ssf, sscount)
+            if on and nss:
+                base = self.pinctrl >> 10 & 0x1F
+                eff["ss"] = (self.ssmask, rotl(val, base) & self.ssmask, self.execctrl >> 29 & 1)
+        ex = Exec(self, v, instr, E, op, arg, F)
+        ex.run()
+        touches_osr = op == 3 or (op == 4 and arg & 0x80) or \
+            (op == 5 and not E >> 3 & 7 and not F >> 3 & 1 and (arg >> 5 & 7) == 7)
+        stallable = op in (1, 2, 3, 4, 5, 6)
+        if ex.stall:
+            self.stalled = True
+            ex.stall_effects(eff)
+            if stallable and E >> 7 & 1:
+                if not self.tmo_active:
+                    self.tmo_active, self.tmo_cnt = True, self.tmo & 0xFFFF
+                else:
+                    self.tmo_cnt = (self.tmo_cnt - 1) & 0xFFFF
+                if self.tmo_cnt == 0:
+                    eff.pop("irq_wait_start", None)
+                    eff.pop("irq_set", None)
+                    self.f_tmo = True
+                    self.epc = self.pc
+                    self.pc = self.tmo_vector()
+                    self.tmo_active = self.stalled = self.exec_pending = self.irq_waiting = False
+                    self.bp_skip = False
+            self._bg_refill(eff, touches_osr)
+            return
+        ex.commit(eff)
+        self.stalled = self.tmo_active = False
+        self.bp_skip = False
+        if ex.new_exec is not None:
+            self.exec_pending, self.exec_instr = True, ex.new_exec
+        else:
+            self.exec_pending = False
+            self.delay = delay
+        if ex.jump is not None:
+            self.pc = ex.jump & 0xFF
+        elif not from_exec:
+            top, bot = self.wrap()
+            if self.pc == top:
+                self.pc = bot
+            elif self.xctrl >> 25 & 1:      # PC5: count modulo 32 inside the page, as PIO's 5-bit PC does
+                self.pc = (self.pc & 0xE0) | ((self.pc + 1) & 0x1F)
+            else:
+                self.pc = (self.pc + 1) & 0xFF
+        self._bg_refill(eff, touches_osr)
+
+    def _bg_refill(self, eff, touches_osr):
+        """RP2040 autopull: on ticks that do not execute OUT, PULL or MOV OSR,
+        an empty OSR is refilled from the TX FIFO in the background."""
+        if touches_osr or not (self.shiftctrl >> 17 & 1) or self.osc < self.thresh(True) or not self.tx:
+            return
+        self.osr, self.osc = self.tx[0], 0
+        eff["pop"] = True
+
+
+class Exec:
+    """Evaluates one instruction. Lane state changes only on commit, so a
+    stalled instruction has no effect apart from its side-set."""
+
+    def __init__(self, lane, v, instr, E, op, arg, F=0):
+        self.l, self.v, self.E, self.op, self.arg, self.F = lane, v, E, op, arg, F
+        self.stall = False
+        self.jump = None
+        self.new_exec = None
+        self.upd = {}
+        self.fx = {}
+        self.stall_fx = {}
+
+    def get(self, k):
+        return self.upd.get(k, getattr(self.l, k))
+
+    def put(self, k, val):
+        self.upd[k] = val
+
+    def commit(self, eff):
+        for k, val in self.upd.items():
+            if k not in self.l.absent:
+                setattr(self.l, k, val)
+        for k, val in self.fx.items():
+            if k in ("irq_set", "irq_clr", "clr_flags"):
+                eff[k] = eff.get(k, 0) | val
+            else:
+                eff[k] = val
+
+    def stall_effects(self, eff):
+        for k, val in self.stall_fx.items():
+            eff[k] = eff.get(k, 0) | val if k == "irq_set" else val
+
+    def run(self):
+        (self.op_jmp, self.op_wait, self.op_in, self.op_out, self.op_pushpull,
+         self.op_mov, self.op_irq, self.op_set)[self.op]()
+
+    # ---- helpers ------------------------------------------------------------------------
+    def cond(self, code):
+        l, v = self.l, self.v
+        x, y = self.get("x"), self.get("y")
+        inb = l.pinctrl >> 15 & 0x1F
+        if code == C_XEQY:
+            return x == y
+        if code == C_XLTY:
+            return x < y
+        if code == C_MATCH:
+            return (l.isr & l.mask) == l.match
+        if code == C_CRCOK:
+            return l.crc == l.check
+        if code == C_NEXTBIT:
+            return bool(l.osr & 1) if l.shiftctrl >> 19 & 1 else bool(l.osr >> 31)
+        if code == C_TXEMPTY:
+            return not l.tx
+        if code == C_RXFULL:
+            return len(l.rx) >= l.caps()[1]
+        if code == C_ISRFULL:
+            return l.isc >= l.thresh(False)
+        if code == C_STUFFDUE:
+            return max(l.coder >> 4 & 0xF, l.coder >> 8 & 0xF) >= l.run_len()
+        if code == C_ALARM:
+            return sx32(v["time"] - l.alarm) >= 0
+        if code == C_TIMEOUT:
+            self.fx["clr_flags"] = self.fx.get("clr_flags", 0) | (1 if l.f_tmo else 0)
+            return l.f_tmo
+        if code == C_STUFFERR:
+            self.fx["clr_flags"] = self.fx.get("clr_flags", 0) | (2 if l.f_stuff else 0)
+            return l.f_stuff
+        if code == C_BITERR:
+            return (l.coder >> 12 & 1) != (v["pins"] >> inb & 1)
+        if code == C_MANIDLE:
+            return not l.man_lock
+        if code == C_EDGE:
+            self.fx["clr_flags"] = self.fx.get("clr_flags", 0) | (8 if l.f_edge else 0)
+            return l.f_edge
+        if C_IRQ0 <= code < C_IRQ0 + 8:
+            return bool(v["irq"] >> (code - C_IRQ0) & 1)
+        if C_PIN0 <= code < C_PIN0 + 8:
+            return bool(v["pins"] >> ((inb + code - C_PIN0) & 31) & 1)
+        return False
+
+    def irq_index(self, idx):
+        i = idx & 7
+        if (idx >> 3 & 3) == 2:
+            i = (i & 4) | ((i + self.l.n) & 3)
+        return i
+
+    def pin_write(self, is_set, value, isdir):
+        """Immediate write, or a timed write into the slot when AT is set.
+        The value is rotated to the OUT (or SET) base and cut by the lane's
+        OUTMASK (or SETMASK) register."""
+        l = self.l
+        base = (l.pinctrl >> 5 if is_set else l.pinctrl) & 0x1F
+        m = l.setmask if is_set else l.outmask
+        val = rotl(value, base) & PINMASK
+        if self.E >> 6 & 1 and l.feat["slot"]:     # without the slot `at` is ignored
+            if l.slot_valid:
+                self.stall = True
+                return
+            self.put("slot_valid", True)
+            self.put("slot_set", bool(is_set))      # the mask is looked up when the slot fires
+            self.put("slot_val", val)
+            self.put("slot_dir", bool(isdir))
+            return
+        self.fx["dir" if isdir else "pin"] = (m, val & m)
+
+    def src_pins(self):
+        return rotl(self.v["pins"], -(self.l.pinctrl >> 15 & 0x1F))
+
+    def src(self, s):
+        return {0: self.src_pins(), 1: self.get("x"), 2: self.get("y"), 3: 0,
+                6: self.get("isr"), 7: self.get("osr")}.get(s, 0)
+
+    # ---- opcodes ------------------------------------------------------------------------
+    def op_jmp(self):
+        l, E, a = self.l, self.E, self.arg
+        code = E & 0x1F
+        if code == 0:
+            c = a >> 5 & 7
+            x, y = self.get("x"), self.get("y")
+            if c == 0:
+                t = True
+            elif c == 1:
+                t = x == 0
+            elif c == 2:
+                t = x != 0
+                self.put("x", (x - 1) & M32)
+            elif c == 3:
+                t = y == 0
+            elif c == 4:
+                t = y != 0
+                self.put("y", (y - 1) & M32)
+            elif c == 5:
+                t = x != y
+            elif c == 6:
+                t = bool(self.v["pins"] >> (l.execctrl >> 24 & 0x1F) & 1)
+            else:
+                t = l.osc < l.thresh(True)
+        else:
+            t = self.cond(code)
+        if t ^ bool(E >> 5 & 1):
+            self.jump = (self.F & 7) << 5 | a & 0x1F
+
+    def op_wait(self):
+        l, E, a, v = self.l, self.E, self.arg, self.v
+        code = E & 0x1F
+        if code:
+            self.stall = not (self.cond(code) ^ bool(E >> 5 & 1))
+            if self.stall:
+                self.fx.pop("clr_flags", None)
+            return
+        pol, s, idx = a >> 7 & 1, a >> 5 & 3, a & 0x1F
+        if s == 0:
+            ok = (v["pins"] >> idx & 1) == pol
+        elif s == 1:
+            ok = (v["pins"] >> (((l.pinctrl >> 15) + idx) & 31) & 1) == pol
+        elif s == 2:
+            f = self.irq_index(idx)
+            ok = (v["irq"] >> f & 1) == pol
+            if ok and pol:
+                self.fx["irq_clr"] = 1 << f
+        else:
+            ok = (v["pins"] >> (((l.execctrl >> 24) + (idx & 3)) & 31) & 1) == pol
+        self.stall = not ok
+
+    def op_in(self):
+        l, E, a, v = self.l, self.E, self.arg, self.v
+        s, n = a >> 5 & 7, a & 0x1F or 32
+        C, N, S, Mn = E >> 5 & 1, E >> 4 & 1, E >> 3 & 1, E >> 2 & 1
+        data = v["time"] if s == 4 else l.edge_ts if s == 5 else self.src(s)
+        coder = l.coder
+        coded = n == 1 and (C or N or S or Mn)
+        if n == 1 and Mn:
+            if not l.man_buf:
+                self.stall = True
+                return
+            data = l.man_buf[0]
+            self.fx["man_pop"] = True
+        if n == 1 and N:
+            sbit = data & 1
+            data = 1 if sbit == (coder >> 1 & 1) else 0
+            coder = (coder & ~2) | sbit << 1
+        if n == 1 and S:
+            d = data & 1
+            run, last = coder >> 8 & 0xF, coder >> 3 & 1
+            mode = l.codercfg >> 3 & 1
+            if run >= l.run_len():
+                if d != (0 if mode == 0 else 1 - last):
+                    self.put("f_stuff", True)
+                run = 0 if mode == 0 else 1
+                self.put("coder", (coder & ~0xF08) | run << 8 | d << 3)
+                return
+            run = (run + 1 if d else 0) if mode == 0 else (run + 1 if d == last else 1)
+            coder = (coder & ~0xF08) | min(run, 15) << 8 | d << 3
+        new_isc = min(32, l.isc + n)
+        autopush = l.shiftctrl >> 16 & 1
+        if autopush and new_isc >= l.thresh(False) and len(l.rx) >= l.caps()[1]:
+            self.stall = True
+            self.fx.pop("man_pop", None)
+            self.stall_fx["rxstall"] = True
+            return
+        d = data & nmask(n)
+        if n == 32:
+            isr = d
+        elif l.shiftctrl >> 18 & 1:
+            isr = (l.isr >> n) | (d << (32 - n))
+        else:
+            isr = ((l.isr << n) | d) & M32
+        if coded and C:
+            self.put("crc", l.crc_next(l.crc, d))
+        if coded:
+            self.put("coder", coder)
+        if autopush and new_isc >= l.thresh(False):
+            self.fx["push"] = isr
+            isr, new_isc = 0, 0
+        self.put("isr", isr)
+        self.put("isc", new_isc)
+
+    def op_out(self):
+        l, E, a = self.l, self.E, self.arg
+        dest, n = a >> 5 & 7, a & 0x1F or 32
+        C, N, S, Mn = E >> 5 & 1, E >> 4 & 1, E >> 3 & 1, E >> 2 & 1
+        coded = n == 1 and (C or N or S or Mn)
+        coder = l.coder
+        osr, osc = l.osr, l.osc
+        mode = l.codercfg >> 3 & 1
+        stuffed = False
+        if n == 1 and S:
+            run, last = coder >> 4 & 0xF, coder >> 2 & 1
+            if run >= l.run_len():
+                stuffed = True
+                data = 0 if mode == 0 else 1 - last
+                coder = (coder & ~0xF4) | (0 if mode == 0 else 1) << 4 | data << 2
+        if not stuffed:
+            if l.shiftctrl >> 17 & 1 and osc >= l.thresh(True):
+                if not l.tx:
+                    self.stall = True
+                    self.stall_fx["txstall"] = True
+                    return
+                osr, osc = l.tx[0], 0
+                self.fx["pop"] = True
+            if n == 32:
+                data, osr = osr, 0
+            elif l.shiftctrl >> 19 & 1:
+                data, osr = osr & nmask(n), osr >> n
+            else:
+                data, osr = osr >> (32 - n), (osr << n) & M32
+            osc = min(32, osc + n)
+            if n == 1 and S:
+                run, last = coder >> 4 & 0xF, coder >> 2 & 1
+                run = (run + 1 if data else 0) if mode == 0 else (run + 1 if data == last else 1)
+                coder = (coder & ~0xF4) | min(run, 15) << 4 | data << 2
+            if coded and C:
+                self.put("crc", l.crc_next(l.crc, data))
+        value = data
+        if coded:
+            line = data & 1
+            if Mn:
+                pol = l.codercfg >> 4 & 1
+                first = line ^ 1 ^ pol
+                coder = (coder & ~(3 << 13)) | 1 << 13 | (first ^ 1) << 14
+                line = first
+            elif N:
+                ltx = coder & 1
+                if line == 0:
+                    ltx ^= 1
+                coder = (coder & ~1) | ltx
+                line = ltx
+            coder = (coder & ~(1 << 12)) | line << 12
+            value = line | (line ^ 1) << 1
+            self.put("coder", coder)
+        self.put("osr", osr)
+        self.put("osc", osc)
+        if dest == 0:
+            self.pin_write(False, value, False)
+        elif dest == 1:
+            self.put("x", value)
+        elif dest == 2:
+            self.put("y", value)
+        elif dest == 4:
+            self.pin_write(False, value, True)
+        elif dest == 5:
+            self.jump = value & 0xFF
+        elif dest == 6:
+            self.put("isr", value)
+            self.put("isc", n)
+        elif dest == 7:
+            self.new_exec = value & 0xFFFF
+        if self.stall:              # slot busy: undo nothing (nothing committed)
+            self.fx.pop("pop", None)
+
+    def op_pushpull(self):
+        l, a = self.l, self.arg
+        if a & 0x1F:
+            return
+        txcap, rxcap = l.caps()
+        if a & 0x80:
+            if a >> 6 & 1 and l.osc < l.thresh(True):
+                return
+            if l.shiftctrl >> 17 & 1 and l.osc == 0:
+                return      # RP2040: with autopull on, PULL is a no-op while the OSR is full
+            if not l.tx:
+                if a >> 5 & 1:
+                    self.stall = True
+                    self.stall_fx["txstall"] = True
+                    return
+                self.put("osr", self.get("x"))
+            else:
+                self.put("osr", l.tx[0])
+                self.fx["pop"] = True
+            self.put("osc", 0)
+        else:
+            if a >> 6 & 1 and l.isc < l.thresh(False):
+                return
+            if len(l.rx) >= rxcap:
+                if a >> 5 & 1:
+                    self.stall = True
+                    self.stall_fx["rxstall"] = True
+                    return
+            else:
+                self.fx["push"] = l.isr
+            self.put("isr", 0)
+            self.put("isc", 0)
+
+    def op_mov(self):
+        l, E, a, v = self.l, self.E, self.arg, self.v
+        dest, mop, s = a >> 5 & 7, a >> 3 & 3, a & 7
+        xd, xs = E >> 3 & 7, E & 7
+        if s == 4:
+            val = {0: l.crc_out(), 1: v["time"], 2: l.edge_ts, 3: l.check, 4: l.mask,
+                   5: l.match, 6: l.alarm, 7: l.flags()}[xs]
+        elif s == 5:
+            sel, nn = l.execctrl >> 5 & 3, l.execctrl & 0x1F
+            if sel == 0:
+                val = M32 if len(l.tx) < nn else 0
+            elif sel == 1:
+                val = M32 if len(l.rx) < nn else 0
+            else:
+                val = M32 if v["irq"] >> (nn & 7) & 1 else 0
+        else:
+            val = self.src(s)
+        if mop == 1:
+            val = ~val & M32
+        elif mop == 2:
+            val = rev32(val)
+        if self.F >> 3 & 1:                 # second destination table: empty, the instruction does nothing
+            return
+        if xd:
+            if xd == 6 and l.slot_valid:
+                self.stall = True
+                return
+            name = {1: "crc", 2: "check", 3: "mask", 4: "match", 5: "tmo", 6: "alarm", 7: "coder"}[xd]
+            val &= {"crc": l.crc_mask(), "tmo": 0xFFFF, "coder": 0x7FFF}.get(name, M32)
+            self.put(name, val)
+            return
+        regs = {1: "x", 2: "y"}
+        if s != 4 and xs in (1, 2) and dest in regs:
+            # ADD / SUB: the operand is X, Y, ISR or OSR as it is (source bits 2 and 0
+            # choose; no invert or reverse), so that the adder does not wait for
+            # the wide source multiplexer.
+            opnd = (l.osr if s & 1 else l.isr) if s & 4 else (l.x if s & 1 else l.y)
+            cur = self.get(regs[dest])
+            val = (cur + opnd if xs == 1 else cur - opnd) & M32
+            self.put(regs[dest], val)
+            return
+        if dest == 0:
+            self.pin_write(False, val, False)
+        elif dest in (1, 2):
+            self.put(regs[dest], val)
+        elif dest == 3:
+            self.pin_write(False, val, True)
+        elif dest == 4:
+            self.new_exec = val & 0xFFFF
+        elif dest == 5:
+            self.jump = val & 0xFF
+        elif dest == 6:
+            self.put("isr", val)
+            self.put("isc", 0)
+        else:
+            self.put("osr", val)
+            self.put("osc", 0)
+
+    def op_irq(self):
+        l, a, v = self.l, self.arg, self.v
+        f = self.irq_index(a & 0x1F)
+        if a >> 6 & 1:
+            self.fx["irq_clr"] = 1 << f
+            return
+        if a >> 5 & 1:
+            if not l.irq_waiting:
+                self.stall_fx["irq_set"] = 1 << f
+                self.stall_fx["irq_wait_start"] = True
+                self.stall = True
+                return
+            if v["irq"] >> f & 1:
+                self.stall = True
+                return
+            self.put("irq_waiting", False)
+            return
+        self.fx["irq_set"] = 1 << f
+
+    def op_set(self):
+        l, E, a = self.l, self.E, self.arg
+        dest, data = a >> 5 & 7, a & 0x1F
+        if E >> 5 & 1:
+            if dest in (1, 2):
+                k = "x" if dest == 1 else "y"
+                cur = self.get(k)
+                self.put(k, (cur - data if E >> 4 & 1 else cur + data) & M32)
+            return
+        if dest == 0:
+            self.pin_write(True, data, False)
+        elif dest == 1:
+            self.put("x", data)
+        elif dest == 2:
+            self.put("y", data)
+        elif dest == 4:
+            self.pin_write(True, data, True)
+
+
+class Chip:
+    def __init__(self):
+        self.imem = [[0] * PMEM_WORDS for _ in range(NLANES)]     # one private program store per lane
+        self.mem = [0] * MEM_WORDS                                 # the core's memory
+        self.core = RvCore(self.mem, share=True)
+        self.core_xpc = 0                       # pc (word) of the instruction last sent to execute
+        # host access to the core's memory: the waiting request, the read-ahead register
+        self.mp_w = self.mp_r = False
+        self.mp_addr = 0
+        self.mp_take, self.mp_q = False, 0      # a host read was served in the previous cycle; its word
+        self.mcap, self.mcap_v, self.memerr = 0, False, False
+        self.lanes = [Lane(self, i) for i in range(NLANES)]
+        self.ctrl_en = 0
+        self.irq = self.inte = self.time = self.fdebug = 0
+        self.pin_out = self.pin_oe = 0          # logical pin registers (32 values, 8 enables)
+        self.pad0 = (0, 0, 0)                   # (uo, uio_out, uio_oe) shown in the first half-cycle
+        self.pincfg = [0, 0, 0, 0]
+        self.cell = [[0, 0] for _ in range(NCELL)]
+        self.cell_q = 0
+        self.p1 = self.p2 = self.n2 = self.n3 = 0
+        self.step_req = 0
+        self.last_pins = 0
+        self.trace = None                       # set to a list to record one line per lane tick
+
+    # ---- pins ----------------------------------------------------------------------------
+    def cfg_bits(self, bit):
+        m = 0
+        for p in range(32):
+            if self.pincfg[p >> 3] >> ((p & 7) * 4 + bit) & 1:
+                m |= 1 << p
+        return m
+
+    def virt(self):
+        """Virtual pins 24-31 as the lanes see them. A logic cell with VEN set
+        replaces virtual pin 24+k by its (registered) output."""
+        v = self.pin_out >> 24 & 0xFF
+        for k, (w0, _) in enumerate(self.cell):
+            if w0 >> 25 & 1:
+                v = (v & ~(1 << k)) | (self.cell_q >> k & 1) << k
+        return v ^ (self.cfg_bits(1) >> 24)
+
+    def cells(self, bus):
+        """Truth-table outputs of the four logic cells for a 32-bit pin bus."""
+        comb = 0
+        for k, (w0, w1) in enumerate(self.cell):
+            idx = sum((bus >> (w0 >> (6 * j) & 0x1F) & 1) << j for j in range(4))
+            comb |= (w1 >> idx & 1) << k
+        return comb
+
+    def pad_state(self, val, oe):
+        """(uo, uio_out, uio_oe) for logical pin values and enables."""
+        v = (val ^ self.cfg_bits(0)) & 0xFFFF
+        od = self.cfg_bits(2) & 0xFF
+        oe &= 0xFF
+        return (v >> 8, v & 0xFF & ~od, (oe & ~od) | (oe & od & ~v & 0xFF))
+
+    def outputs(self):
+        """Pad outputs for both halves of the cycle: [(uo, uio_out, uio_oe), ...]."""
+        return [self.pad0, self.pad_state(self.pin_out, self.pin_oe)]
+
+    # ---- host bus ----------------------------------------------------------------------------
+    def read(self, addr):
+        """Combinational read data for this cycle. Memory addresses return the
+        read-ahead register: ask for the word with cycle(pre=True, pre_addr=...) first."""
+        a = addr & 0xFFF
+        if R_MEM <= a < R_MEM + MEM_WORDS:
+            return self.mcap
+        if a == R_CSTAT:
+            c = self.core
+            return ((self.ctrl_en >> 2 & 1) | c.halted << 1 | c.illegal << 2 | c.late << 3 |
+                    self.memerr << 4 | (self.mp_w or self.mp_r) << 5 | self.mcap_v << 6 |
+                    self.core_xpc << 16)
+        if a == R_ID:
+            return ID_VALUE
+        if a == R_VERSION:
+            return VERSION
+        if a == R_CTRL:
+            return self.ctrl_en
+        if a == R_FSTAT:
+            v = 0
+            for i, l in enumerate(self.lanes):
+                txc, rxc = l.caps()
+                v |= (len(l.rx) >= rxc) << i | (not l.rx) << (8 + i)
+                v |= (len(l.tx) >= txc) << (16 + i) | (not l.tx) << (24 + i)
+            return v
+        if a == R_FDEBUG:
+            return self.fdebug
+        if a == R_FLEVEL:
+            return sum((len(l.tx) | len(l.rx) << 4) << (8 * i) for i, l in enumerate(self.lanes))
+        if a == R_IRQ:
+            return self.irq
+        if a == R_INTE:
+            return self.inte
+        if a == R_TIME:
+            return self.time
+        if a == R_PADS_IN:
+            return (self.p2 & 0xFFFFFF) | self.virt() << 24
+        if a == R_PADS_OUT:
+            return self.pin_out & PINMASK
+        if a == R_PADS_OE:
+            return self.pin_oe & 0xFF
+        if R_LANE <= a < R_LANE + NLANES * LANE_STRIDE:
+            l = self.lanes[(a - R_LANE) // LANE_STRIDE]
+            o = (a - R_LANE) % LANE_STRIDE
+            if o == L_RXF:
+                return l.rx[0] if l.rx else 0
+            if o == L_INSTR:
+                return l.exec_instr if l.exec_pending else l.ir
+            return {L_ADDR: l.pc | l.epc << 8, L_STATUS: l.status_word(), L_X: l.x, L_Y: l.y,
+                    L_ISR: l.isr, L_OSR: l.osr, L_EDGE: l.edge_ts, L_CRC: l.crc}.get(o, 0)
+        return 0
+
+    # ---- one clock ---------------------------------------------------------------------------
+    def cycle(self, ui_in=0, uio_in=0, ui_in_n=None, uio_in_n=None,
+              we=False, addr=0, wdata=0, rack=False, rreq=False, pre=False, pre_addr=0):
+        """One clock period. ui_in/uio_in are the pad inputs sampled at the
+        rising edge that ends the cycle; *_n are those sampled at the falling
+        edge in the middle (default: the same). we/addr/wdata: host register
+        write. rack: host finished reading addr (pops RXF). rreq: the host
+        samples the read data of addr in the next cycle. pre/pre_addr: read
+        ahead (asks for a word of the core's memory). Returns the pad outputs
+        of both halves of the cycle."""
+        outs = self.outputs()
+        if ui_in_n is None:
+            ui_in_n = ui_in
+        if uio_in_n is None:
+            uio_in_n = uio_in
+        T = self.time
+        inv = self.cfg_bits(1) & 0xFFFFFF
+        raw_p = ((uio_in & 0xFF) | outs[1][0] << 8 | (ui_in & 0xFF) << 16) ^ inv
+        raw_n = ((uio_in_n & 0xFF) | outs[0][0] << 8 | (ui_in_n & 0xFF) << 16) ^ inv
+        vv = self.virt()
+        pins = (self.p2 & 0xFFFFFF) | vv << 24
+        n3f = (self.n3 & 0xFFFFFF) | vv << 24
+        comb = self.cells(pins)
+        self.last_pins = pins
+        view = {"pins": pins, "p2": pins, "n3": n3f, "irq": self.irq, "time": T, "step": False}
+        a = addr & 0xFFF
+        in_lane = R_LANE <= a < R_LANE + NLANES * LANE_STRIDE
+        a_lane, a_off = (a - R_LANE) // LANE_STRIDE, (a - R_LANE) % LANE_STRIDE
+        in_mem = R_MEM <= a < R_MEM + MEM_WORDS
+        tx0 = [len(l.tx) for l in self.lanes]          # FIFO levels at the start of the cycle
+        rx0 = [len(l.rx) for l in self.lanes]
+        rxh0 = [l.rx[0] if l.rx else 0 for l in self.lanes]
+
+        effs = [{} for _ in self.lanes]
+        halts = 0
+        for i, l in enumerate(self.lanes):
+            eff = effs[i]
+            # timed-write slot (runs every cycle)
+            if l.slot_valid:
+                d = sx32(T + 2 - (l.alarm & ~1))
+                if d >= 0:
+                    m = l.setmask if l.slot_set else l.outmask
+                    eff["slot"] = (m, l.slot_val & m, l.slot_dir, l.alarm & 1)
+                    if d > 0:
+                        eff["late"] = True
+            en, step = self.ctrl_en >> i & 1, self.step_req >> i & 1
+            run, half = False, 0
+            if l.fetch_busy:
+                # The program store was written in the previous cycle, so its
+                # output is not the instruction at PC: the lane (divider
+                # included) holds for this one cycle.
+                eff["half"] = 0
+                continue
+            if en:
+                if l.div_ctr == 0:
+                    phase = l.div_frac
+                    s = l.div_frac + (l.clkdiv >> 8 & 0xFF)
+                    l.div_frac = s & 0xFF
+                    l.div_ctr = ((l.clkdiv >> 16 & 0xFFFF) or 0x10000) - 1 + (s >> 8)
+                    run = True
+                    half = int(bool(l.xctrl >> 17 & 1) and phase >= 128)
+                else:
+                    l.div_ctr -= 1
+            if run or step or (not en and l.exec_pending):
+                v2 = dict(view)
+                v2["step"] = bool(step)
+                if self.trace is not None:
+                    self.trace.append(self._trace_line(i, l))
+                l.tick(v2, eff)
+                if eff.get("halt"):
+                    halts |= 1 << i
+            eff["half"] = half
+
+        # the core: one cycle, on the state at the start of the cycle
+        run = bool(self.ctrl_en & CTRL_CORE)
+        cev = {}
+        if run:
+            caps0 = [l.caps() for l in self.lanes]
+            fl = self.irq << 8
+            for i in range(NLANES):
+                fl |= ((rx0[i] > 0) | (tx0[i] < caps0[i][0]) << 1 | (tx0[i] == 0) << 2 |
+                       (rx0[i] >= caps0[i][1]) << 3) << (4 * i)
+            cev = self.core.step(
+                pins=pins, flags=fl,
+                rx_valid=[rx0[i] > 0 for i in range(NLANES)], rx_data=rxh0,
+                tx_full=[tx0[i] >= caps0[i][0] for i in range(NLANES)],
+                tx_afull=[tx0[i] + 1 == caps0[i][0] for i in range(NLANES)],
+                outw=(self.pin_out & 0xFF00FFFF) | (self.pin_oe & 0xFF) << 16)
+            if "sent" in cev:
+                self.core_xpc = cev["sent"]
+        else:
+            self.core.idle(pins)
+        self.last_cev = cev             # for tests and traces
+
+        # merge pin effects: per lane slot < Manchester < instruction < side-set;
+        # then lane 0 < lane 1 < core < logic cells
+        po, poe = self.pin_out, self.pin_oe & 0xFF
+        hv_w = ho_w = 0                 # pins whose last write this cycle lands half a cycle late
+        irq_set = irq_clr = 0
+        fd_events = fd_clear = 0
+        for i, eff in enumerate(effs):
+            h = eff["half"]
+            writes = []
+            if "slot" in eff:
+                m, val, isdir, sh = eff["slot"]
+                writes.append((isdir, m, val, sh))
+            if "man" in eff:
+                writes.append((False, eff["man"][0], eff["man"][1], h))
+            if "pin" in eff:
+                writes.append((False, eff["pin"][0], eff["pin"][1], h))
+            if "dir" in eff:
+                writes.append((True, eff["dir"][0], eff["dir"][1], h))
+            if "ss" in eff:
+                m, val, isdir = eff["ss"]
+                writes.append((bool(isdir), m, val, h))
+            for isdir, m, val, hh in writes:
+                if isdir:
+                    m &= 0xFF
+                    poe = (poe & ~m) | (val & m)
+                    ho_w = (ho_w & ~m) | (m if hh else 0)
+                else:
+                    m &= PINMASK
+                    po = (po & ~m) | (val & m)
+                    hv_w = (hv_w & ~m) | (m if hh else 0)
+            irq_set |= eff.get("irq_set", 0)
+            irq_clr |= eff.get("irq_clr", 0)
+            if eff.get("txstall"):
+                fd_events |= 1 << (24 + i)
+            if eff.get("rxstall"):
+                fd_events |= 1 << i
+        if "pw" in cev:                 # the core writes whole cycles only
+            m, val = cev["pw"]
+            mo = (m >> 16) & 0xFF
+            poe = (poe & ~mo) | ((val >> 16) & mo)
+            ho_w &= ~mo
+            m &= PINMASK
+            po = (po & ~m) | (val & m)
+            hv_w &= ~m
+        if "irq" in cev:
+            irq_set |= cev["irq"][0]
+            irq_clr |= cev["irq"][1]
+        # A logic cell that overrides a pad writes its truth-table output to
+        # that pin every cycle, with priority over everybody (higher cell wins).
+        for k, (w0, _) in enumerate(self.cell):
+            if w0 >> 26 & 1 and (w0 >> 27) < 16:
+                p = w0 >> 27
+                po = (po & ~(1 << p)) | (comb >> k & 1) << p
+                hv_w &= ~(1 << p)
+
+        # lane-local state that is updated at the end of the cycle
+        for i, (l, eff) in enumerate(zip(self.lanes, effs)):
+            if "slot" in eff:
+                l.slot_valid = False
+            if eff.get("late"):
+                l.f_late = True
+            if eff.get("irq_wait_start"):
+                l.irq_waiting = True
+            clr = eff.get("clr_flags", 0)
+            if clr & 1:
+                l.f_tmo = False
+            if clr & 2:
+                l.f_stuff = False
+            if eff.get("man_pop"):
+                l.man_buf.pop(0)
+            if eff.get("pop"):
+                l.tx.pop(0)
+            if "push" in eff:
+                l.rx.append(eff["push"])
+            # edge unit
+            self._edge_unit(l, T, pins, n3f, clr & 8)
+            # Manchester decoder
+            self._man_decoder(l, pins, n3f)
+
+        # the core's FIFO accesses. A push by the core wins over a push by the host in
+        # the same cycle; a pop by both takes one word.
+        host_rxpop = rack and in_lane and a_off == L_RXF
+        host_txpush = we and in_lane and a_off == L_TXF
+        core_pushed = [False] * NLANES
+        core_pop = cev.get("pop", [])
+        if "push" in cev:
+            k, val = cev["push"]
+            core_pushed[k] = True
+            if tx0[k] < self.lanes[k].caps()[0]:
+                self.lanes[k].tx.append(val & M32)
+            else:
+                fd_events |= 1 << (16 + k)
+        for i, l in enumerate(self.lanes):
+            if rx0[i] > 0 and (i in core_pop or (host_rxpop and a_lane == i)):
+                l.rx.pop(0)
+            elif rx0[i] == 0 and host_rxpop and a_lane == i:
+                fd_events |= 1 << (8 + i)
+
+        # host access to the core's memory: served in a cycle the core leaves free
+        busy = bool(cev.get("busy"))
+        g_w, g_r = self.mp_w and not busy, self.mp_r and not busy
+        mcap_v0, took = self.mcap_v, self.mp_take
+        if took:
+            self.mcap, self.mcap_v = self.mp_q, True
+        self.mp_take = g_r
+        if g_w:
+            self.mem[self.mp_addr] = wdata & M32
+            self.mp_w = False
+        if g_r:
+            self.mp_q = self.mem[self.mp_addr]
+            self.mp_r = False
+        left = self.mp_w or self.mp_r          # a request that is still waiting
+        if we and self.mp_w:                    # the data of a waiting write is gone
+            self.mp_w = False
+            self.memerr = True
+        if we and in_mem:
+            self.mp_w, self.mp_r, self.mp_addr = True, False, a - R_MEM
+            if left:
+                self.memerr = True
+        elif pre and R_MEM <= (pre_addr & 0xFFF) < R_MEM + MEM_WORDS:
+            self.mp_r, self.mp_w, self.mp_addr = True, False, (pre_addr & 0xFFF) - R_MEM
+            self.mcap_v = False
+            if left:
+                self.memerr = True
+        if rreq and in_mem and not (took or mcap_v0):      # sampled before the word was there
+            self.memerr = True
+        if not run:
+            self.core.reset()                   # run = 0 holds the core in reset
+
+        # host access
+        host_set = host_clr = 0
+        pmem_written = -1
+        new_ctrl = self.ctrl_en & ~halts
+        self.step_req = 0
+        pincfg_old = list(self.pincfg)
+        if we:
+            if a == R_CTRL:
+                newly = wdata & ~self.ctrl_en
+                new_ctrl = wdata & 0x7
+                for i, l in enumerate(self.lanes):
+                    if newly >> i & 1:
+                        l.bp_skip = True
+                    if wdata >> (4 + i) & 1:
+                        l.restart()
+                    if wdata >> (8 + i) & 1:
+                        l.div_ctr, l.div_frac = 0, 0
+                    if wdata >> (12 + i) & 1:
+                        l.bp_skip = True
+                self.step_req = wdata >> 12 & 0x3
+            elif a == R_CSTAT:
+                if wdata & CS_MEMERR:
+                    self.memerr = False
+            elif a == R_FDEBUG:
+                fd_clear = wdata
+            elif a == R_IRQ:
+                host_clr = wdata & 0xFF
+            elif a == R_IRQ_FORCE:
+                host_set = wdata & 0xFF
+            elif a == R_INTE:
+                self.inte = wdata & 0xFF
+            elif R_PINCFG <= a < R_PINCFG + 4:
+                self.pincfg[a - R_PINCFG] = wdata & 0x77777777
+            elif R_CELL <= a < R_CELL + 2 * NCELL:
+                self.cell[(a - R_CELL) >> 1][a & 1] = wdata & (0xFE7DF7DF if not a & 1 else 0xFFFF)
+            elif R_IMEM <= a < R_IMEM + NLANES * PMEM_WORDS:
+                pmem_written = (a - R_IMEM) // PMEM_WORDS
+                self.imem[pmem_written][(a - R_IMEM) % PMEM_WORDS] = wdata & M32
+            elif in_lane:
+                if self.lane_write(self.lanes[a_lane], a_off, wdata & M32, effs[a_lane],
+                                   tx0[a_lane], core_pushed[a_lane]):
+                    fd_events |= 1 << (16 + a_lane)
+        self.fdebug = ((self.fdebug & ~fd_clear) | fd_events) & 0x03030303
+
+        # registers that update at the clock edge
+        self.irq = ((self.irq & ~irq_clr & ~host_clr) | irq_set | host_set) & 0xFF
+        self.ctrl_en = new_ctrl
+        # first-half pad values of the next cycle: pins written half a cycle
+        # late keep their old value until the falling edge
+        new_cfg, self.pincfg = self.pincfg, pincfg_old
+        self.pad0 = self.pad_state((self.pin_out & hv_w) | (po & ~hv_w), (self.pin_oe & ho_w) | (poe & ~ho_w))
+        self.pincfg = new_cfg
+        self.pin_out, self.pin_oe = po & PINMASK, poe & 0xFF
+        self.cell_q = comb
+        self.p2, self.n3 = self.p1, self.n2
+        self.p1, self.n2 = raw_p & 0xFFFFFF, raw_n & 0xFFFFFF
+        self.time = (T + 2) & M32
+        if we and a == R_TIME:
+            self.time = wdata & 0xFFFFFFFE
+        # program stores: a write uses the memory's only port, so that lane's
+        # output register keeps its old value and the lane holds for a cycle
+        for i, l in enumerate(self.lanes):
+            if pmem_written == i:
+                l.fetch_busy = True
+            else:
+                l.ir = self.imem[i][l.pc]
+                l.fetch_busy = False
+        return outs
+
+    def _trace_line(self, i, l):
+        ins = l.exec_instr if l.exec_pending else l.ir
+        return (self.time, i, l.pc, ins, l.delay, l.x, l.y, l.isr, l.osr, l.isc, l.osc, bool(l.exec_pending))
+
+    def _edge_unit(self, l, T, p2f, n3f, clear):
+        pin, mode = l.xctrl >> 18 & 0x1F, l.xctrl >> 23 & 3
+        prev, mid, cur = l.edge_prev, n3f >> pin & 1, p2f >> pin & 1
+        hit = None
+        if mode:
+            ok = lambda pol: mode == 3 or (mode == 1 and pol) or (mode == 2 and not pol)
+            if mid != cur and ok(cur):
+                hit = (T - 2, cur)
+            elif prev != mid and ok(mid):
+                hit = (T - 3, mid)
+        if clear:
+            l.f_edge = False
+        if hit:
+            l.edge_ts, l.edge_pol, l.f_edge = hit[0] & M32, hit[1], True
+        l.edge_prev = cur
+
+    def _man_decoder(self, l, p2f, n3f):
+        cfg = l.codercfg
+        if not (cfg >> 5 & 1):
+            l.man_lock, l.man_t, l.man_buf = False, 0, []
+            l.man_prev = p2f >> (l.pinctrl >> 15 & 0x1F) & 1
+            return
+        pin = l.pinctrl >> 15 & 0x1F
+        mt = cfg >> 8 & 0xFF
+        thr, idle = mt - (mt >> 2), mt + (mt >> 1)
+        pol = cfg >> 4 & 1
+        for s in (n3f >> pin & 1, p2f >> pin & 1):
+            l.man_t = min(255, l.man_t + 1)
+            if s != l.man_prev and (not l.man_lock or l.man_t >= thr):
+                if len(l.man_buf) < 2:
+                    l.man_buf.append(s ^ pol)
+                else:
+                    l.f_manovf = True
+                l.man_t, l.man_lock = 0, True
+            l.man_prev = s
+            if l.man_lock and l.man_t > idle:
+                l.man_lock = False
+
+    def lane_write(self, l, o, v, eff, tx_start, core_pushed):
+        """Host write to a lane register. Returns True on a TX FIFO overflow."""
+        txc, rxc = l.caps()
+        f = l.feat
+        if o == L_TXF:
+            if tx_start < txc and not core_pushed:
+                l.tx.append(v)
+            else:
+                return True
+        elif o == L_CLKDIV:
+            l.clkdiv = v & 0xFFFFFF00
+        elif o == L_EXECCTRL:
+            l.execctrl = v & 0x7F7FFFFF
+        elif o == L_SHIFTCTRL:
+            old, l.shiftctrl = l.shiftctrl, v & 0xFFFF0000
+            if (old ^ l.shiftctrl) >> 30:
+                l.tx, l.rx = [], []
+        elif o == L_ADDR:
+            l.pc = v & 0xFF
+        elif o == L_INSTR:
+            l.exec_pending, l.exec_instr = True, v & 0x0FFFFFFF
+        elif o == L_PINCTRL:
+            l.pinctrl = v & 0xE00FFFFF
+        elif o == L_XCTRL:
+            l.xctrl = v & (0x03FFFFFF if f["edge"] else 0x0203FFFF)     # edge pin and mode need the edge unit
+        elif o == L_STATUS:
+            for bit, name in ((1, "f_tmo"), (2, "f_stuff"), (3, "f_bp"), (5, "f_late"),
+                              (6, "f_edge"), (9, "f_manovf")):
+                if v >> bit & 1:
+                    setattr(l, name, False)
+        elif o in (L_X, L_Y, L_ISR, L_OSR):
+            setattr(l, {L_X: "x", L_Y: "y", L_ISR: "isr", L_OSR: "osr"}[o], v)
+        elif o == L_CRC:
+            if f["crc"]:
+                l.crc = v & l.crc_mask()
+        elif o == L_POLY:
+            if f["crc"]:
+                l.poly = v
+        elif o == L_CRCCFG:
+            if f["crc"]:
+                l.crccfg = v & 0x7F
+        elif o == L_CHECK:
+            if f["crc"]:
+                l.check = v
+        elif o == L_MASK:
+            if f["match"]:
+                l.mask = v
+        elif o == L_MATCH:
+            if f["match"]:
+                l.match = v
+        elif o == L_TMO:
+            l.tmo = v & 0xFFFF
+        elif o == L_ALARM:
+            if f["slot"]:
+                l.alarm = v
+        elif o == L_CODER:
+            l.coder = v & 0x7FFF
+        elif o == L_CODERCFG:
+            l.codercfg = v & (0xFF3F if f["manrx"] else 0x001F)     # decoder enable and bit time need the decoder
+        elif o == L_OUTMASK:
+            l.outmask = v & PINMASK
+        elif o == L_SETMASK:
+            l.setmask = v & PINMASK
+        elif o == L_SSMASK:
+            l.ssmask = v & PINMASK
+        return False

@@ -1,0 +1,47 @@
+; Lane programs written for Kairos P4 (two lanes + core). See programs/rv/ for the core side.
+
+; ---------------------------------------------------------------------------
+; SPI target (mode 0) whose replies are decided by the core while the transfer
+; is running (core program: programs/rv/spi_regs.s).
+; CS_N = ui3 (JMP pin), SCK = ui4, MOSI = ui5, MISO = uio3. Full clock.
+; Logic cell 0 drives v0 = SCK or CS_N, logic cell 1 drives v1 = SCK and not CS_N,
+; so one WAIT ends on "SCK moved" and on "deselected".
+;
+; Every received byte goes to the RX FIFO (bits 7:0). At each byte boundary the
+; next reply byte is taken from the TX FIFO (bits 31:24), or 0x00 if there is none;
+; so a reply that depends on a byte must be in the FIFO half an SCK period after
+; that byte's last rising edge. When the chip is deselected MISO is released, a
+; partly received byte is dropped, replies not yet sent are thrown away, and IRQ
+; flag 5 tells the core that the transaction is over.
+.program spi_dev
+.pins in=ui5 out=uio3,1 set=uio3,1 jmp=ui3
+.shift in=left autopush=8 out=left pull=8
+desel:
+    set pindirs, 0              ; release MISO at once
+    mov isr, null               ; drop a partly received byte
+drain:
+    jmp txempty ended           ; throw away replies that were not sent
+    pull noblock
+    jmp drain
+ended:
+    irq set 5                   ; tell the core: the transaction is over
+public entry:
+    set pindirs, 0
+    set x, 0                    ; what `pull noblock` loads when there is no reply: 0x00
+    wait 1 jmppin
+    wait 0 jmppin               ; CS_N falls: selected
+    mov osr, null               ; the reply to the first byte is always 0x00
+    mov pins, ::osr             ; show the first bit (OSR bit 31)
+    set pindirs, 1
+bit:
+    wait 1 gpio 24              ; v0: SCK rises, or deselected
+    jmp pin desel
+    in pins, 1                  ; sample MOSI (the 8th bit pushes the byte)
+    wait 0 gpio 25              ; v1: SCK falls, or deselected
+    jmp pin desel
+    out null, 1
+    mov pins, ::osr             ; show the next bit
+    jmp !osre bit
+    pull noblock                ; byte boundary: the next reply byte, or 0x00
+    mov pins, ::osr
+    jmp bit

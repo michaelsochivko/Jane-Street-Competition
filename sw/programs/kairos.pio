@@ -1,0 +1,344 @@
+; Kairos-native protocol programs.
+; Each program carries its own lane configuration in directives, so one file
+; describes a protocol completely. Pin names: uio0-7, uo0-7, ui0-7, v0-7.
+; SPDX-License-Identifier: Apache-2.0
+
+; ---------------------------------------------------------------------------
+; I2C controller. SDA = uio0, SCL = uio1, both configured open-drain, so
+; writing 1 releases a line and writing 0 pulls it low. Waits for SCL to
+; really go high (clock stretching).
+; Each TX word is one byte transfer, MSB first:
+;   [31] START before, [30] STOP after, [29:21] nine bits = data[7:0], ack
+; For writes send ack=1 (release) and read the target's ACK back; for reads
+; send data=0xFF and ack=0 (ACK) or 1 (NACK). Each RX word holds the nine
+; sampled bits (data read back, then the ACK bit).
+.program i2c_ctl
+.side_set 1 opt
+.pins out=uio0,1 set=uio0,1 in=uio0 side=uio1
+.shift out=left autopull=11 in=left autopush=9
+next:
+    out x, 1                        ; START flag
+    out y, 1                        ; STOP flag
+    jmp !x bytes
+    set pins, 1        side 1 [1]   ; release SDA and SCL (also a repeated START)
+    wait 1 pin 1                    ; SCL really high
+    set pins, 0               [1]   ; SDA falls while SCL is high: START
+    nop                side 0 [1]
+bytes:
+    set x, 8                        ; nine bits
+bitloop:
+    out pins, 1        side 0 [1]   ; data while SCL is low
+    nop                side 1       ; release SCL
+    wait 1 pin 1                    ; clock stretching
+    in pins, 1                [1]   ; sample SDA
+    jmp x-- bitloop    side 0
+    jmp !y next
+    set pins, 0        side 0 [1]   ; STOP: SDA low,
+    nop                side 1 [1]   ; SCL high,
+    wait 1 pin 1
+    set pins, 1               [1]   ; then SDA high
+    jmp next
+
+; ---------------------------------------------------------------------------
+; Edge recorder: pushes the half-cycle timestamp of every edge on ui3.
+.program edge_record
+.edge pin=ui3 mode=both
+.shift in=left autopush=32
+.join rx
+.wrap_target
+    wait edge
+    in edge, 32
+.wrap
+
+; ---------------------------------------------------------------------------
+; Edge replayer: TX words are absolute times (half-cycles) of alternate
+; rising and falling edges on uo5. Each edge lands exactly at its time, with
+; half-cycle resolution. Edges must be at least 3 clock cycles apart.
+.program edge_replay
+.pins set=uo5,1
+.join tx
+.wrap_target
+    pull block
+    mov alarm, osr            ; waits while the previous timed write is pending
+    set pins, 1 at            ; lands exactly at ALARM
+    pull block
+    mov alarm, osr
+    set pins, 0 at
+.wrap
+
+; ---------------------------------------------------------------------------
+; 10BASE-T transmitter. TD+ = uo0 and TD- = uo1 (the coder writes the line
+; value and its complement). Lane tick = half a bit time (clkdiv 3 at
+; 60 MHz, or 2.5 with .ddr at 50 MHz). The host sends the number of bits
+; minus one, then the frame (preamble, SFD, data, FCS) LSB first.
+.program eth_tx
+.pins out=uo0,2 set=uo0,2
+.shift out=right autopull=32
+.coder man=ieee
+.wrap_target
+    out x, 32
+bitloop:
+    out pins, 1 man           ; first half now, second half on the next tick
+    jmp x-- bitloop
+    set pins, 1 [3]           ; end of frame: TD+ high for two bit times
+    set pins, 0               ; then idle
+.wrap
+
+; ---------------------------------------------------------------------------
+; 10BASE-T receiver: the Manchester decoder recovers the bits from the RX
+; comparator output on ui4. Run the lane at the full clock. After each
+; frame the lane pushes the last partial word, then the number of bits, and
+; raises IRQ 0.
+.program eth_rx
+.pins in=ui4
+.coder manrx mant=12
+.shift in=right autopush=32
+.join rx
+.timeout ticks=12 vector=eof
+.wrap_target
+    mov y, ~null
+    wait !manidle
+bitloop:
+    in pins, 1 man timeout
+    jmp y-- bitloop
+eof:
+    push
+    mov isr, ~y
+    push
+    irq set 0
+.wrap
+
+; ---------------------------------------------------------------------------
+; JTAG probe: TDI = uo0, TMS = uo1, TCK = uo2, TDO = ui4. Each clock uses
+; two bits of the TX stream (TDI, TMS) and returns one TDO bit.
+.program jtag
+.side_set 1
+.pins out=uo0,2 in=ui4 side=uo2
+.shift out=right autopull=32 in=right autopush=32
+.wrap_target
+    out pins, 2     side 0 [1]
+    in pins, 1      side 0          ; sample TDO before the rising edge, so a
+    nop             side 1 [1]      ; stalled push can never clock the target
+.wrap
+
+; ---------------------------------------------------------------------------
+; SWD probe: SWDIO = uio2, SWCLK = uo2. Each clock uses two bits of the TX
+; stream: drive enable, then value. Returns the SWDIO level sampled just
+; before each rising SWCLK edge.
+.program swd
+.side_set 1
+.pins out=uio2,1 in=uio2 side=uo2
+.shift out=right autopull=32 in=right autopush=32
+.wrap_target
+    out pindirs, 1  side 0
+    out pins, 1     side 0 [1]
+    in pins, 1      side 0          ; sample while SWCLK is low
+    nop             side 1 [1]
+.wrap
+
+
+; ---------------------------------------------------------------------------
+; USB low-speed packet transmitter. D+ = uio4, D- = uio5. The host sends the
+; number of bits minus one, then the packet bits LSB first: SYNC, PID, payload
+; and CRC. The coder adds NRZI and bit stuffing; every bit, stuff bits
+; included, takes exactly four lane ticks (clkdiv 10 at 60 MHz). A stuff bit
+; that falls after the last bit is sent before the end-of-packet.
+.program usb_tx
+.pins out=uio4,2 set=uio4,2
+.clkdiv 10
+.shift out=right autopull=32
+.join tx
+.coder run=6 mode=ones
+.wrap_target
+    pull block
+    out x, 32                   ; bits - 1
+    mov coder, null             ; NRZI level J, run counter cleared
+    set pins, 2                 ; J: D+ low, D- high
+    set pindirs, 3
+bit:
+    jmp stuffdue sb             ; a stuff bit is due: send it first
+    out pins, 1 nrzi stuff
+    jmp x-- bit [1]
+    jmp stuffdue tsb
+eop:
+    set pins, 0 [7]             ; end of packet: SE0 for two bits,
+    set pins, 2 [3]             ; J for one bit,
+    set pindirs, 0              ; then release the bus
+.wrap
+sb:
+    out pins, 1 nrzi stuff [1]  ; the stuff bit takes no data from the OSR
+    jmp bit
+tsb:
+    out pins, 1 nrzi stuff [2]
+    jmp eop
+
+; ---------------------------------------------------------------------------
+; USB low-speed packet receiver with clock recovery. D+ = uio4 is IN pin 0,
+; and logic cell 0 makes SE0 = D+ NOR D- on v0, the JMP pin. The lane ticks
+; ten times per bit (clkdiv 4 at 60 MHz). Each transition on D+ re-times
+; the next sample, so the receiver follows a sender whose clock is off by
+; several percent; a bit without a transition ends with the timeout, which
+; resumes at smp. NRZI decoding, destuffing and the CRC16 check are done by
+; the coder. Received bits are pushed 16 at a time (bits 31:16, first bit in
+; bit 16). After the end of the packet the lane pushes 1 if the CRC16 of the
+; data after the PID is good, or 2 if it is not.
+.program usb_rx
+.pins in=uio4 jmp=v0
+.clkdiv 4
+.shift in=right autopush=16
+.join rx
+.coder run=6 mode=ones
+.crc width=16 poly=0x8005 check=0x800d
+.edge pin=uio4 mode=both
+.timeout ticks=5 vector=smp
+start:
+    mov coder, null             ; NRZI reference level J, run counter cleared
+    set y, 15                   ; SYNC and PID: 16 bits before the CRC16 starts
+    wait 1 pin 0 [1]            ; SYNC starts with K: D+ rises
+.wrap_target
+smp:
+    jmp pin eop                 ; SE0: end of packet
+    in pins, 1 nrzi stuff crc   ; sample near the bit centre
+    jmp y-- clr
+    mov crc, ~null              ; after the PID: start the CRC16
+clr:
+    jmp edge wt                 ; forget an edge seen too early
+wt:
+    wait edge timeout [2]       ; the next transition re-times the next sample
+.wrap
+eop:
+    mov isr, null               ; drop a partial half-word
+    jmp crcok good
+    set y, 2
+    jmp report
+good:
+    set y, 1
+report:
+    mov isr, y
+    push
+    jmp start
+
+; ---------------------------------------------------------------------------
+; CAN 2.0A transmitter. TX = uo0 and RX = ui4 (a transceiver's pins). The
+; host sends the number of frame bits minus one (SOF to the end of the data
+; field), then those bits MSB first. The lane waits for 11 recessive bits on
+; the bus, then sends the frame, adding the CRC-15 and the bit stuffing. At
+; each bit's check point it compares the bus with what it sent: a difference
+; (lost arbitration, or a bit error) makes it stop driving at once and skip
+; the rest of the frame's bits. It reports 0 = sent and acknowledged,
+; 1 = no acknowledgement, 0xFFFFFFFE or 0xFFFFFFFF = stopped. Lane tick = a
+; fifth of a bit (clkdiv 12 for 1 Mbit/s); each bit is driven at its first
+; tick and checked at its third (40%). The program fills its 32-word bank,
+; so the last instruction falls through to the first. The host sets TX high
+; (recessive) before starting the lane.
+.program can_tx
+.pins out=uo0,1 set=uo0,1 in=ui4
+.clkdiv 12
+.shift out=left autopull=32 in=left
+.coder run=5 mode=equal
+.crc width=15 poly=0x4599
+.timeout ticks=54 vector=sof
+top:
+    pull block                  ; next frame from the host
+    out x, 32                   ; frame bits - 1
+.wrap_target
+idle:
+    wait 0 pin 0 timeout        ; a dominant bit restarts the 11-bit idle count;
+.wrap                           ; 55 recessive ticks resume at sof
+fsb:
+    out pins, 1 stuff [1]       ; a stuff bit takes no data and no CRC
+fchk:
+    jmp biterr lost
+    jmp frame
+csb:
+    out pins, 1 stuff [1]
+cchk:
+    jmp biterr stop
+    jmp crcl
+tsb:
+    out pins, 1 stuff [1]
+    jmp biterr stop
+    jmp tail
+lost:
+    out null, 1                 ; skip the rest of the frame's bits
+    jmp x-- lost
+stop:
+    mov isr, ~null
+    jmp fin
+sof:
+    mov crc, null
+    mov coder, null             ; new stuffing run
+    set y, 14                   ; CRC-15: 15 bits
+frame:
+    jmp stuffdue fsb            ; tick 1: a stuff bit is due
+    out pins, 1 stuff crc       ; tick 2: drive the bit
+    jmp x-- fchk                ; tick 3
+    jmp biterr stop             ; tick 4: check the last data bit
+    mov osr, crc                ; tick 5: the CRC sequence, MSB first
+crcl:
+    jmp stuffdue csb
+    out pins, 1 stuff
+    jmp y-- cchk
+    jmp biterr stop [1]
+tail:
+    jmp stuffdue tsb            ; a stuff bit after the last CRC bit
+fin:
+    set pins, 1 [8]             ; CRC delimiter, then the ACK slot
+    in pins, 1                  ; sample the ACK slot (0 = acknowledged)
+    push
+
+; ---------------------------------------------------------------------------
+; PS/2 receiver (keyboard or mouse to host). DATA = uio6 is IN pin 0 and
+; CLK = uio7 is IN pin 1; the device drives the clock and data is valid when
+; the clock falls. The CRC unit, set to 1 bit wide, checks the odd parity
+; on-chip: good bytes are pushed (bits 30:23 of the word), and a byte with a
+; parity error is reported as 0xFFFFFFFF.
+.program ps2_rx
+.pins in=uio6
+.shift in=right
+.crc width=1 poly=1 check=1
+.wrap_target
+    mov crc, null
+    wait 0 pin 1                ; start bit
+    set x, 8                    ; 8 data bits and the parity bit
+bitloop:
+    wait 1 pin 1
+    wait 0 pin 1                ; clock falls: the bit is valid
+    in pins, 1 crc
+    jmp x-- bitloop
+    wait 1 pin 1
+    wait 0 pin 1                ; stop bit
+    jmp crcok good
+    mov isr, ~null              ; parity error
+good:
+    push
+    wait 1 pin 1
+.wrap
+
+; ---------------------------------------------------------------------------
+; SPI target (the chip is the peripheral), mode 0, 8-bit words, MSB first.
+; CS_N = ui3, SCK = ui4, MOSI = ui5 (IN pin 0), MISO = uio3, which is driven
+; only while the chip is selected. Received bytes are pushed (bits 7:0).
+; Reply bytes are taken from the TX FIFO (bits 31:24); when it is empty the
+; reply is 0x00, so the controller's clock never has to wait. When CS_N goes
+; high, SCK stops and the timeout returns the lane to idle.
+.program spi_target
+.pins in=ui5 out=uio3,1 set=uio3,1
+.shift in=left autopush=8 out=left
+.timeout ticks=1000 vector=idle
+idle:
+    set pindirs, 0              ; release MISO
+    wait 1 gpio 19
+    wait 0 gpio 19              ; CS_N falls: selected
+    set pindirs, 1
+    mov x, null                 ; default reply
+byte:
+    pull noblock                ; next reply byte, or 0x00
+    set y, 7
+bit:
+    out pins, 1                 ; MISO changes while SCK is low
+    wait 1 gpio 20 timeout      ; SCK rises:
+    in pins, 1                  ; sample MOSI
+    wait 0 gpio 20 timeout
+    jmp y-- bit
+    jmp byte

@@ -1,0 +1,488 @@
+/*
+ * kairos_core.v (prototype P4) - two lanes, each with a private 256-word
+ * program store; one RV32E core with a 512-word memory (program, data and
+ * packet buffer); the pin unit they share (synchronisers, falling-edge
+ * sampling, glitch-free half-cycle outputs); registered logic cells; the IRQ
+ * flags; and the host register bus.
+ * Specified by sw/kairos/model.py (class Chip).
+ *
+ * Pin priority (the one rule). Everybody writes the same output word
+ * {virtual pins, output enables of uio 7-0, pin levels 15-0}. Writes made in
+ * one clock are applied in the order lane 0, lane 1, core, logic cells; a
+ * later writer wins on the bits both write. A bit nobody writes keeps its
+ * value. Output inversion and the open-drain rule come after that, so an
+ * open-drain pin is never driven high, whoever writes it.
+ *
+ * Pad outputs. Every pad signal is the XOR of a rising-edge flop (pa) and a
+ * falling-edge flop (pb). Only one of the two changes at any clock edge, so a
+ * pad can never show a runt pulse, whether a write lands on the rising edge
+ * or (half-cycle writes of a lane) on the falling edge.
+ *
+ * Core memory. The core owns the memory port in every clock in which it asks
+ * for it (c_req). A host access waits in a one-entry request register and is
+ * served in the first clock without a core request, so it never moves an
+ * instruction of the core. Read data is kept in MCAP for the bridge.
+ */
+`default_nettype none
+
+module kairos_core #(
+    parameter NCELL     = 2,        // logic cells (1..4)
+    parameter L0_LH     = 2,        // lane 0: log2 FIFO words per direction
+    parameter L0_CRC    = 1,
+    parameter L0_EDGE   = 1,
+    parameter L0_SLOT   = 1,
+    parameter L0_MANRX  = 1,
+    parameter L0_MATCH  = 1,
+    parameter L1_LH     = 1,        // lane 1
+    parameter L1_CRC    = 0,
+    parameter L1_EDGE   = 0,
+    parameter L1_SLOT   = 0,
+    parameter L1_MANRX  = 0,
+    parameter L1_MATCH  = 0
+) (
+    input  wire        clk,
+    input  wire        rst_n,       // asynchronous reset, released after a rising edge
+    input  wire        rst_nn,      // the same, released after a falling edge (for the falling-edge flops)
+    input  wire [7:0]  ui_in,
+    input  wire [7:0]  uio_in,
+    output wire [7:0]  uo_out,
+    output wire [7:0]  uio_out,
+    output wire [7:0]  uio_oe,
+    input  wire [11:0] bus_addr,
+    input  wire [31:0] bus_wdata,
+    input  wire        bus_we,
+    input  wire        bus_rack,
+    input  wire        bus_rreq,    // the bridge samples bus_rdata in the next clock
+    input  wire        bus_pre,     // read ahead: the word at bus_pre_addr will be sampled later
+    input  wire [11:0] bus_pre_addr,
+    output reg  [31:0] bus_rdata,
+    output wire        irq_line,
+    output wire [7:0]  irq_flags
+);
+
+  localparam NL = 2;
+
+  // ------------------------------------------------------------------ registers
+  reg [2:0]  ctrl_en;         // [0] lane 0, [1] lane 1, [2] core
+  reg [1:0]  step_req;
+  reg [7:0]  irq, inte;
+  reg [31:1] time_q;
+  reg [7:0]  fdebug;          // {txstall[1:0], txover[1:0], rxunder[1:0], rxstall[1:0]}
+  reg [15:0] cfg_oinv;        // per-pin configuration: output inversion (pads 0-15)
+  reg [31:0] cfg_iinv;        // input inversion (all 32 pins)
+  reg [7:0]  cfg_od;          // open drain (uio pads)
+  reg [19:0] cw_in  [0:NCELL-1];    // logic cells: four 5-bit input selects,
+  reg [NCELL-1:0] cw_ven, cw_ovr;   // drive virtual pin 24+k, override a pad,
+  reg [4:0]  cw_pin [0:NCELL-1];    // which pad,
+  reg [15:0] cw_lut [0:NCELL-1];    // truth table
+  reg [NCELL-1:0] cell_q;
+  reg [23:0] p1, p2, n2, n3;
+  reg [23:0] n1;              // falling-edge sample
+  reg [31:0] pin_out;         // logical value per pin (bits 16-23 are never written)
+  reg [7:0]  pin_oe;          // logical output enables of the uio pins
+  reg [23:0] pa;              // pad toggle flops, rising edge:  {uio_oe, uo_out, uio_out}
+  reg [23:0] pb;              // pad toggle flops, falling edge
+  reg [1:0]  fetch_busy;
+  // host access to the core memory
+  reg        mp_w, mp_r;      // a write / a read is waiting for a free clock
+  reg [8:0]  mp_addr;
+  reg        mp_take;         // the memory output holds the host's word in this clock
+  reg [31:0] mcap;            // the word read for the host
+  reg        mcap_v;
+  reg        memerr;          // a host access was lost (sticky)
+
+  wire [31:0] time_r = {time_q, 1'b0};
+
+  integer i;                  // loop index of combinational blocks
+  integer iq;                 // loop index of the clocked block
+  genvar g;
+
+  // ------------------------------------------------------------------ pads
+  function [23:0] pad_state;   // {uio_oe, uo_out, uio_out} for logical values and enables
+    input [15:0] val;
+    input [7:0]  oe;
+    input [15:0] oinv;
+    input [7:0]  od;
+    reg [15:0] v;
+    begin
+      v = val ^ oinv;
+      pad_state = {(oe & ~od) | (oe & od & ~v[7:0]), v[15:8], v[7:0] & ~od};
+    end
+  endfunction
+
+  wire [23:0] pad = pa ^ pb;
+  assign uio_out = pad[7:0];
+  assign uo_out  = pad[15:8];
+  assign uio_oe  = pad[23:16];
+
+  // ------------------------------------------------------------------ pad inputs, virtual pins, cells
+  wire [23:0] raw  = {ui_in, pad[15:8], uio_in} ^ cfg_iinv[23:0];
+  reg  [7:0]  virt_c;
+  always @(*) begin
+    virt_c = pin_out[31:24];
+    for (i = 0; i < NCELL; i = i + 1)
+      if (cw_ven[i]) virt_c[i] = cell_q[i];
+  end
+  wire [7:0]  virt = virt_c ^ cfg_iinv[31:24];
+  wire [31:0] pins_bus = {virt, p2};
+  wire [31:0] n3_bus   = {virt, n3};
+
+  wire [NCELL-1:0] cell_comb;
+  generate
+    for (g = 0; g < NCELL; g = g + 1) begin : g_cell
+      wire [3:0] idx = {pins_bus[cw_in[g][19:15]], pins_bus[cw_in[g][14:10]],
+                        pins_bus[cw_in[g][9:5]], pins_bus[cw_in[g][4:0]]};
+      assign cell_comb[g] = cw_lut[g][idx];
+    end
+  endgenerate
+
+  always @(negedge clk or negedge rst_nn) begin
+    if (!rst_nn) begin
+      n1 <= 24'd0;
+      pb <= 24'd0;
+    end else begin
+      n1 <= raw;
+      pb <= pad_state(pin_out[15:0], pin_oe, cfg_oinv, cfg_od) ^ pa;
+    end
+  end
+
+  // ------------------------------------------------------------------ bus decode
+  wire       a_lane = (bus_addr[11:6] == 6'd1);                                // 0x040-0x07F
+  wire       a_ln   = bus_addr[5];
+  wire       a_pm   = (bus_addr[11:8] == 4'd1) || (bus_addr[11:8] == 4'd2);    // 0x100-0x2FF
+  wire       a_mem  = (bus_addr[11:9] == 3'b010);                              // 0x400-0x5FF
+  wire       w_ctrl = bus_we && (bus_addr == 12'h001);
+
+  // ------------------------------------------------------------------ lanes
+  wire [7:0]  l_pma  [0:NL-1];
+  wire [31:0] l_ir   [0:NL-1];
+  wire [31:0] l_rd   [0:NL-1];
+  wire [31:0] l_om   [0:NL-1];
+  wire [31:0] l_ov   [0:NL-1];
+  wire [31:0] l_oh   [0:NL-1];
+  wire [7:0]  l_em   [0:NL-1];
+  wire [7:0]  l_ev   [0:NL-1];
+  wire [7:0]  l_eh   [0:NL-1];
+  wire [7:0]  l_iset [0:NL-1];
+  wire [7:0]  l_iclr [0:NL-1];
+  wire [NL-1:0] l_halt, l_txst, l_rxst, l_txov, l_rxun, l_txfull, l_rxfull;
+  wire [NL-1:0] l_rxv, l_txaf, l_txe;
+  wire [3:0]  l_txl  [0:NL-1];
+  wire [3:0]  l_rxl  [0:NL-1];
+  wire [NL-1:0] pm_we;
+  wire [31:0] l_rxh  [0:NL-1];
+  wire [1:0]  c_pop, c_push;
+  wire [31:0] c_txd;
+
+  generate
+    for (g = 0; g < NL; g = g + 1) begin : g_lane
+      wire sel = a_lane && (a_ln == g);
+      assign pm_we[g] = bus_we && a_pm && (bus_addr[9:8] == g + 1);
+      kairos_pmem u_pmem (
+          .clk(clk), .we(pm_we[g]),
+          .addr(pm_we[g] ? bus_addr[7:0] : l_pma[g]),
+          .din(bus_wdata), .dout(l_ir[g])
+      );
+      kairos_lane #(
+          .LANE(g),
+          .LH(g == 0 ? L0_LH : L1_LH),
+          .HAS_CRC(g == 0 ? L0_CRC : L1_CRC),
+          .HAS_EDGE(g == 0 ? L0_EDGE : L1_EDGE),
+          .HAS_SLOT(g == 0 ? L0_SLOT : L1_SLOT),
+          .HAS_MANRX(g == 0 ? L0_MANRX : L1_MANRX),
+          .HAS_MATCH(g == 0 ? L0_MATCH : L1_MATCH)
+      ) u_lane (
+          .clk(clk), .rst_n(rst_n),
+          .en(ctrl_en[g]),
+          .step(step_req[g]),
+          .restart(w_ctrl && bus_wdata[4 + g]),
+          .divrestart(w_ctrl && bus_wdata[8 + g]),
+          .bp_skip_set(w_ctrl && ((bus_wdata[g] && !ctrl_en[g]) || bus_wdata[12 + g])),
+          .fetch_busy(fetch_busy[g]), .ir(l_ir[g]), .pm_addr(l_pma[g]),
+          .pins(pins_bus), .n3_bus(n3_bus),
+          .irq(irq), .time_now(time_r),
+          .bus_we(bus_we && sel), .bus_rack(bus_rack && sel),
+          .bus_off(bus_addr[4:0]), .bus_wdata(bus_wdata), .bus_rdata(l_rd[g]),
+          .out_m(l_om[g]), .out_v(l_ov[g]), .out_h(l_oh[g]),
+          .oe_m(l_em[g]), .oe_v(l_ev[g]), .oe_h(l_eh[g]),
+          .irq_set(l_iset[g]), .irq_clr(l_iclr[g]),
+          .halt(l_halt[g]),
+          .ev_txstall(l_txst[g]), .ev_rxstall(l_rxst[g]),
+          .ev_txover(l_txov[g]), .ev_rxunder(l_rxun[g]),
+          .tx_level(l_txl[g]), .rx_level(l_rxl[g]),
+          .tx_full(l_txfull[g]), .rx_full(l_rxfull[g]),
+          .c_push(c_push[g]), .c_wdata(c_txd), .c_pop(c_pop[g]),
+          .rx_head_o(l_rxh[g]), .rx_valid(l_rxv[g]), .tx_afull(l_txaf[g]), .tx_empty(l_txe[g])
+      );
+    end
+  endgenerate
+
+  // ------------------------------------------------------------------ the core and its memory
+  wire        c_run = ctrl_en[2];
+  wire [8:0]  c_addr;
+  wire        c_we, c_mreq;
+  wire [31:0] c_wdata, mem_dout;
+  wire [3:0]  c_wstrb;
+  wire [31:0] c_pm, c_pv;
+  wire [7:0]  c_iset, c_iclr;
+  wire        c_halted, c_illegal, c_late;
+  wire [8:0]  c_pc;
+  // FLAGS: per lane {RX full, TX empty, TX has room, RX has data}, then the IRQ flags
+  wire [15:0] c_flags = {irq, l_rxfull[1], l_txe[1], ~l_txfull[1], l_rxv[1],
+                              l_rxfull[0], l_txe[0], ~l_txfull[0], l_rxv[0]};
+
+  rv_core u_rv (
+      .clk(clk), .rst_n(rst_n), .run(c_run),
+      .mem_addr(c_addr), .mem_we(c_we), .mem_wdata(c_wdata), .mem_wstrb(c_wstrb),
+      .mem_rdata(mem_dout), .mem_req(c_mreq),
+      .pins(pins_bus), .outw({pin_out[31:24], pin_oe, pin_out[15:0]}),
+      .pw_m(c_pm), .pw_v(c_pv),
+      .rx_valid(l_rxv), .rx_data0(l_rxh[0]), .rx_data1(l_rxh[1]), .rx_pop(c_pop),
+      .tx_full(l_txfull), .tx_afull(l_txaf), .tx_push(c_push), .tx_data(c_txd),
+      .flags(c_flags), .irq_set(c_iset), .irq_clr(c_iclr),
+      .halted(c_halted), .illegal(c_illegal), .late(c_late), .dbg_pc(c_pc)
+  );
+
+  wire        c_req  = c_run && c_mreq;          // the core uses the port in this clock
+  wire        c_wr   = c_run && c_we;
+  wire        g_w    = mp_w && !c_req;           // the waiting host access is served
+  wire        g_r    = mp_r && !c_req;
+  kairos_cmem u_cmem (
+      .clk(clk),
+      .we(c_wr || g_w),
+      .re((c_req && !c_wr) || g_r),
+      .addr(c_req ? c_addr : mp_addr),
+      .din(c_req ? c_wdata : bus_wdata),
+      .bm(c_req ? {{8{c_wstrb[3]}}, {8{c_wstrb[2]}}, {8{c_wstrb[1]}}, {8{c_wstrb[0]}}} : 32'hFFFF_FFFF),
+      .dout(mem_dout)
+  );
+  wire        h_wr   = bus_we && a_mem;                          // new host requests
+  wire        h_rd   = bus_pre && (bus_pre_addr[11:9] == 3'b010);
+  wire        mp_left = (mp_w && !g_w) || (mp_r && !g_r);        // a request that is still waiting
+
+  // ------------------------------------------------------------------ merge pin writes: lane 0, lane 1, core, cells
+  reg [31:0] po_n;
+  reg [15:0] hv_n;           // pins whose last write this cycle lands half a cycle late
+  reg [7:0]  oe_n, ho_n;
+  reg [7:0]  iset_all, iclr_all;
+  always @(*) begin
+    po_n = pin_out;
+    hv_n = 16'd0;
+    oe_n = pin_oe;
+    ho_n = 8'd0;
+    iset_all = c_iset;
+    iclr_all = c_iclr;
+    for (i = 0; i < NL; i = i + 1) begin
+      po_n = (po_n & ~l_om[i]) | (l_ov[i] & l_om[i]);
+      hv_n = (hv_n & ~l_om[i][15:0]) | (l_oh[i][15:0] & l_om[i][15:0]);
+      oe_n = (oe_n & ~l_em[i]) | (l_ev[i] & l_em[i]);
+      ho_n = (ho_n & ~l_em[i]) | (l_eh[i] & l_em[i]);
+      iset_all = iset_all | l_iset[i];
+      iclr_all = iclr_all | l_iclr[i];
+    end
+    // the core: whole-cycle writes to levels, virtual pins and output enables
+    po_n = (po_n & ~c_pm) | (c_pv & c_pm);
+    hv_n = hv_n & ~c_pm[15:0];
+    oe_n = (oe_n & ~c_pm[23:16]) | (c_pv[23:16] & c_pm[23:16]);
+    ho_n = ho_n & ~c_pm[23:16];
+    // a logic cell that overrides a pad writes it every cycle, above everybody
+    for (i = 0; i < NCELL; i = i + 1) begin
+      if (cw_ovr[i] && !cw_pin[i][4]) begin
+        po_n[cw_pin[i][3:0]] = cell_comb[i];
+        hv_n[cw_pin[i][3:0]] = 1'b0;
+      end
+    end
+  end
+  // first-half pad values of the next cycle: a half-cycle write keeps the old value until the falling edge
+  wire [15:0] val_h0 = (pin_out[15:0] & hv_n) | (po_n[15:0] & ~hv_n);
+  wire [7:0]  oe_h0  = (pin_oe & ho_n) | (oe_n & ~ho_n);
+
+  // ------------------------------------------------------------------ read mux
+  reg [31:0] fstat, flevel, fdbg_rd;
+  always @(*) begin
+    fstat = 32'd0;
+    flevel = 32'd0;
+    fdbg_rd = 32'd0;
+    for (i = 0; i < NL; i = i + 1) begin
+      fstat[i]      = l_rxfull[i];
+      fstat[8 + i]  = (l_rxl[i] == 4'd0);
+      fstat[16 + i] = l_txfull[i];
+      fstat[24 + i] = (l_txl[i] == 4'd0);
+      flevel[8*i +: 4]     = l_txl[i];
+      flevel[8*i + 4 +: 4] = l_rxl[i];
+      fdbg_rd[i]      = fdebug[i];
+      fdbg_rd[8 + i]  = fdebug[2 + i];
+      fdbg_rd[16 + i] = fdebug[4 + i];
+      fdbg_rd[24 + i] = fdebug[6 + i];
+    end
+  end
+
+  always @(*) begin
+    if (a_mem) begin
+      bus_rdata = mcap;
+    end else if (a_lane) begin
+      bus_rdata = l_rd[a_ln];
+    end else begin
+      case (bus_addr)
+        12'h000: bus_rdata = 32'h4B41_4952;    // "KAIR"
+        12'h001: bus_rdata = {29'd0, ctrl_en};
+        12'h002: bus_rdata = fstat;
+        12'h003: bus_rdata = fdbg_rd;
+        12'h004: bus_rdata = flevel;
+        12'h005: bus_rdata = {24'd0, irq};
+        12'h007: bus_rdata = {24'd0, inte};
+        12'h008: bus_rdata = time_r;
+        12'h009: bus_rdata = pins_bus;
+        12'h00A: bus_rdata = {pin_out[31:24], 8'd0, pin_out[15:0]};
+        12'h00B: bus_rdata = {24'd0, pin_oe};
+        12'h00C: bus_rdata = 32'h0004_0000;
+        12'h00D: bus_rdata = {7'd0, c_pc, 9'd0, mcap_v, mp_w | mp_r, memerr, c_late, c_illegal, c_halted, c_run};
+        default: bus_rdata = 32'd0;
+      endcase
+    end
+  end
+
+  assign irq_line  = |(irq & inte);
+  assign irq_flags = irq;
+
+  // ------------------------------------------------------------------ state update
+  wire [7:0] fd_set = {l_txst, l_txov, l_rxun, l_rxst};
+  wire [7:0] fd_clr = {bus_wdata[25:24], bus_wdata[17:16], bus_wdata[9:8], bus_wdata[1:0]};
+
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      ctrl_en <= 3'd0; step_req <= 2'd0; irq <= 8'd0; inte <= 8'd0; time_q <= 31'd0;
+      fdebug <= 8'd0; cell_q <= {NCELL{1'b0}};
+      p1 <= 24'd0; p2 <= 24'd0; n2 <= 24'd0; n3 <= 24'd0;
+      pin_out <= 32'd0; pin_oe <= 8'd0; pa <= 24'd0;
+      cfg_oinv <= 16'd0; cfg_iinv <= 32'd0; cfg_od <= 8'd0;
+      cw_ven <= {NCELL{1'b0}}; cw_ovr <= {NCELL{1'b0}};
+      for (iq = 0; iq < NCELL; iq = iq + 1) begin
+        cw_in[iq] <= 20'd0;
+        cw_pin[iq] <= 5'd0;
+        cw_lut[iq] <= 16'd0;
+      end
+      fetch_busy <= 2'b11;
+      mp_w <= 1'b0; mp_r <= 1'b0; mp_addr <= 9'd0; mp_take <= 1'b0; mcap <= 32'd0; mcap_v <= 1'b0;
+      memerr <= 1'b0;
+    end else begin
+      // pins
+      p1 <= raw;
+      p2 <= p1;
+      n2 <= n1;
+      n3 <= n2;
+      cell_q <= cell_comb;
+      pin_out <= {po_n[31:24], 8'd0, po_n[15:0]};
+      pin_oe <= oe_n;
+      pa <= pad_state(val_h0, oe_h0, cfg_oinv, cfg_od) ^ pb;
+      fetch_busy <= pm_we;
+
+      // control
+      step_req <= 2'd0;
+      ctrl_en <= ctrl_en & {1'b1, ~l_halt};
+      time_q <= time_q + 31'd1;
+      fdebug <= fdebug | fd_set;
+      irq <= (irq & ~iclr_all) | iset_all;
+
+      // host access to the core memory: one request waits for a clock the core leaves free
+      mp_take <= g_r;
+      if (mp_take) begin
+        mcap <= mem_dout;
+        mcap_v <= 1'b1;
+      end
+      if (g_w) mp_w <= 1'b0;
+      if (g_r) mp_r <= 1'b0;
+      if (bus_we && mp_w && !g_w) begin        // the data of a waiting write is gone
+        mp_w <= 1'b0;
+        memerr <= 1'b1;
+      end
+      if (h_wr) begin
+        mp_w <= 1'b1; mp_r <= 1'b0; mp_addr <= bus_addr[8:0];
+        if (mp_left) memerr <= 1'b1;
+      end else if (h_rd) begin
+        mp_r <= 1'b1; mp_w <= 1'b0; mp_addr <= bus_pre_addr[8:0];
+        mcap_v <= 1'b0;
+        if (mp_left) memerr <= 1'b1;
+      end
+      if (bus_rreq && a_mem && !(mcap_v || mp_take)) memerr <= 1'b1;   // sampled before the word was there
+
+      if (bus_we) begin
+        case (bus_addr)
+          12'h001: begin
+            ctrl_en <= bus_wdata[2:0];
+            step_req <= bus_wdata[13:12];
+          end
+          12'h003: fdebug <= (fdebug & ~fd_clr) | fd_set;
+          12'h005: irq <= (irq & ~iclr_all & ~bus_wdata[7:0]) | iset_all;
+          12'h006: irq <= (irq & ~iclr_all) | iset_all | bus_wdata[7:0];
+          12'h007: inte <= bus_wdata[7:0];
+          12'h008: time_q <= bus_wdata[31:1];
+          12'h00D: if (bus_wdata[4]) memerr <= 1'b0;
+          default: ;
+        endcase
+        if (bus_addr[11:2] == 10'h004) begin        // PINCFG0-3: 4 bits per pin {-, od, iinv, oinv}
+          for (iq = 0; iq < 8; iq = iq + 1) begin
+            cfg_iinv[{bus_addr[1:0], 3'd0} + iq] <= bus_wdata[4*iq + 1];
+            if (!bus_addr[1]) cfg_oinv[{bus_addr[0], 3'd0} + iq] <= bus_wdata[4*iq];
+            if (bus_addr[1:0] == 2'd0) cfg_od[iq] <= bus_wdata[4*iq + 2];
+          end
+        end
+        if (bus_addr[11:3] == 9'h004 && bus_addr[2:1] < NCELL) begin   // CELLn: two words each
+          if (bus_addr[0]) begin
+            cw_lut[bus_addr[2:1]] <= bus_wdata[15:0];
+          end else begin
+            cw_in[bus_addr[2:1]]  <= {bus_wdata[22:18], bus_wdata[16:12], bus_wdata[10:6], bus_wdata[4:0]};
+            cw_ven[bus_addr[2:1]] <= bus_wdata[25];
+            cw_ovr[bus_addr[2:1]] <= bus_wdata[26];
+            cw_pin[bus_addr[2:1]] <= bus_wdata[31:27];
+          end
+        end
+      end
+    end
+  end
+
+`ifdef FORMAL_CORE
+  // ---- Formal properties, proved with SymbiYosys (formal/core.sby). -------------------
+  // Both clock edges are modelled (multiclock); the lanes' program stores and the core
+  // memory are cut out, so the properties hold for ANY program and memory contents.
+  (* gclk *) reg f_gclk;
+  reg        f_past_valid = 1'b0;
+  reg        f_rn = 1'b0, f_rnn = 1'b0;   // the two resets at the previous instant
+  reg [23:0] f_pa, f_pb;
+  reg [7:0]  f_od_prev;
+  always @(posedge f_gclk) begin
+    f_past_valid <= 1'b1;
+    f_pa <= pa;
+    f_pb <= pb;
+    f_rn <= rst_n;
+    f_rnn <= rst_nn;
+  end
+  always @(posedge clk) f_od_prev <= cfg_od;
+  // Environment (what src/project.v guarantees): both resets are active at the
+  // start, and they are always asserted together; they are released separately.
+  always @(*) if (!f_past_valid) assume(!rst_n && !rst_nn);
+  always @(*) if (f_rn && !rst_n) assume(f_rnn && !rst_nn);
+  always @(*) if (f_rnn && !rst_nn) assume(f_rn && !rst_n);
+  // 1. The pin-priority rule never drives an open-drain pin high: the output value of
+  //    an open-drain pin is always 0, so the pin can only pull low or let go, whatever
+  //    the lanes, the core and the cells write (from the cycle after its open-drain
+  //    bit was set).
+  always @(*) if (f_past_valid) assert((uio_out & cfg_od & f_od_prev) == 8'd0);
+  // 2. Reset releases every bidirectional pin at once, with or without a clock.
+  //    (The formal model of an asynchronous reset acts one instant after the pin.)
+  always @(*) if (!f_rn && !f_rnn && !rst_n && !rst_nn) assert(uio_oe == 8'd0);
+  // 3. No pad can glitch: of the two flops whose XOR drives a pad, at most one
+  //    changes at any instant (outside reset, which clears both).
+  always @(posedge f_gclk) if (f_rn && f_rnn && rst_n && rst_nn) assert(((pa ^ f_pa) & (pb ^ f_pb)) == 24'd0);
+  // Helper invariant for the induction: while only the falling-edge reset is
+  // still active, the falling-edge pad flops are zero.
+  always @(*) if (!f_rnn && !rst_nn) assert(pb == 24'd0);
+  // 4. Memory arbitration: the host is served only in a clock the core does not use,
+  //    and the memory is never written and read, or addressed by both, in one clock.
+  always @(*) if (f_past_valid && rst_n) begin
+    assert(!((g_w || g_r) && c_req));
+    assert(!(mp_w && mp_r));
+  end
+`endif
+
+endmodule
