@@ -3,7 +3,7 @@ project:
   title:        "Undetermined Title"
   author:       "Michael Sochivko"
   discord:      "yellow.mp4"      
-  description:  ""
+  description:  "Jane Street ASIC design challenge."
   language:     "Verilog"
   clock_hz:     50000000
 
