@@ -13,7 +13,7 @@ two drivers ever fought over a bidirectional pin.
 import os
 
 import cocotb
-from cocotb.triggers import ClockCycles, Timer, ValueChange
+from cocotb.triggers import ClockCycles, RisingEdge, Timer, ValueChange
 
 from kairos_tb import (CLK_HZ, CLK_PS, GATES, K, Kairos, assemble, check_no_contention,
                        load_programs, load_rv, rv_assemble, start_chip)
@@ -878,4 +878,390 @@ async def test_eth_station_replies_alone(dut):
     assert st["run"] and not st["halted"] and not st["mem_error"], st
     count = (await host.mem_read((0x7C0 + 24) // 4, 1))[0]
     assert count == 3, count
+    check_no_contention(board)
+
+
+# ------------------------------------------------------------------------------ shadow-execution monitor
+# A lane runs a transmitter program "in shadow": its pin (uo4 = pin 12) is withheld from the pad
+# (SHMASK) and every clock half the value it would drive is compared with the wire, which for a uo
+# pin k is the input ui k (pin 20). The first difference is latched (SHTIME, SHPINS, SHSTAT.who,
+# SHPC) and sets the sticky SHFAIL flag: a lane condition (`shfail`), an IRQ flag the core sees in
+# FLAGS, and the host interrupt line.
+#
+# Alignment: lane 1 runs a two-word trigger (`set pins, 1`, then `in time, 32`) started in the same
+# CTRL write as the shadow lane, so the testbench (playing an external device that shares a start
+# strobe with the chip) knows the exact clock at which the shadow program starts, and lane 1 reports
+# the chip TIME of the strobe's first half-cycle (`trig`). Wire changes are made a quarter clock
+# after a rising edge.
+SH_PIN, SH_WIRE, TRIG_PIN = 12, 20, 13
+SH_BIT = 1 << SH_PIN
+
+
+def trig_prog(extra=""):
+    return with_pins(assemble(f"""
+.program trig
+    set pins, 1
+    in time, 32
+    push
+{extra}
+end:
+    jmp end
+""")["trig"], set_base=13, set_count=2, clkdiv_int=1, in_right=0)
+
+
+def one_word(text, side=""):
+    return assemble(f".program w\n{side}\n    {text}\n")["w"].words[0]
+
+
+async def shadow_start(host, prog0, words0, slack, adopt=0, irq=0x80 | 7 << 4, extra="", idle_high=True):
+    """Load prog0 (lane 0, in shadow on pin 12) and the trigger (lane 1), arm the monitor
+    and return a coroutine starter; the caller starts its wire driver first."""
+    trig = trig_prog(extra)
+
+    def setup(k):
+        k.write(K.R_SHMASK, SH_BIT)     # first: from now on the pin is withheld
+        k.stop([0, 1])
+        k.load(prog0, 0, offset=0)
+        k.load(trig, 1, offset=0)
+        k.exec(1, one_word("set pins, 0"))
+        if idle_high:
+            k.exec(0, one_word("nop side 1", ".side_set 1 opt"))   # idle level of a UART line
+        for w in words0:
+            k.lw(0, K.L_TXF, w)
+        k.write(K.R_ADOPT, adopt)
+        k.write(K.R_SHCTRL, slack | irq)
+        k.write(K.R_INTE, 0x80)
+        k.write(K.R_IRQ, 0xFF)
+        k.write(K.R_SHSTAT, 1)          # clear the record (the idle mismatch before the lane ran)
+    await host.run(setup)
+
+
+async def shadow_go(host):
+    await host.run(lambda k: k.start([0, 1]))
+
+
+async def shadow_record(host):
+    st = await host.read(K.R_SHSTAT)
+    return dict(fail=st & 1, who=st >> 16 & 3, time=await host.read(K.R_SHTIME),
+                pins=await host.read(K.R_SHPINS), pc=await host.read(K.R_SHPC))
+
+
+async def drive_cycles(dut, board, pin, lead_cycles, segs):
+    """After the trigger edge: wait lead_cycles clocks, then drive (level, clocks) segments,
+    each change a quarter clock after a rising edge."""
+    await RisingEdge(board.net(TRIG_PIN))
+    await ClockCycles(dut.clk, lead_cycles)
+    for lvl, n in segs:
+        await Timer(CLK_PS // 4, unit="ps")
+        board.drive(pin, lvl)
+        await ClockCycles(dut.clk, n)
+
+
+def uart_segs(data, bit=32):
+    segs = []
+    for b in data:
+        segs += [(0, bit)] + [((b >> i) & 1, bit) for i in range(8)] + [(1, bit)]
+    return segs
+
+
+UART_SH = None
+
+
+def uart_shadow_prog():
+    # the official uart_tx, unmodified; 1.875 Mbaud (8 ticks per bit at divider 4)
+    return with_pins(PICO["uart_tx"], out_base=SH_PIN, out_count=1, side_base=SH_PIN, out_right=1,
+                     in_base=SH_PIN, clkdiv_int=4, clkdiv_frac=0)
+
+
+async def run_uart_shadow(dut, board, host, data, segs, slack):
+    board.drive(SH_WIRE, 1)
+    await shadow_start(host, uart_shadow_prog(), list(data), slack)
+    drv = cocotb.start_soon(drive_cycles(dut, board, SH_WIRE, 32, segs))
+    await shadow_go(host)
+    trig = (await host.get_words(1, 1))[0]
+    await drv
+    await ClockCycles(dut.clk, 200)
+    return trig, await shadow_record(host)
+
+
+@cocotb.test()
+async def test_shadow_uart_clean(dut):
+    """(a) The official uart_tx runs in shadow against a correct external sender that starts on
+    the shared strobe: with SHSLACK = 0 (no tolerance at all) no clock half differs, the pad stays
+    withheld (uo4 is never driven), and the lane ends idle at its `pull`."""
+    board, host = await start_chip(dut)
+    data = b"\x0fK\xa5"
+    seen = []
+
+    async def watch():
+        while True:
+            await ValueChange(board.net(SH_PIN))
+            seen.append(board.read(SH_PIN))
+    w = cocotb.start_soon(watch())
+    trig, rec = await run_uart_shadow(dut, board, host, data, uart_segs(data) + [(1, 64)], slack=0)
+    w.cancel()
+    assert rec["fail"] == 0, rec
+    assert board.read(SH_PIN) == 0 and not seen, ("withheld pin moved", seen)
+    assert (await host.read(K.R_IRQ)) & 0x80 == 0
+    assert (await host.lane_read(0, K.L_ADDR)) & 0xFF == 0, "uart_tx should be back at its pull"
+    check_no_contention(board)
+
+
+@cocotb.test()
+async def test_shadow_uart_faults(dut):
+    """(b) Planted faults in the external sender, each in a fresh run, SHSLACK = 3 half-cycles:
+    1. one edge 1 clock late (2 half-cycles, inside the slack): not flagged;
+    2. one edge half a bit (16 clocks) late: flagged at exactly the half-cycle the edge was due + 3;
+    3. one data bit flipped: flagged at exactly the half-cycle the wrong bit began + 3.
+    SHPINS names pin 12, SHSTAT.who lane 0, SHPC the uart_tx loop (`out` or `jmp`), the IRQ flag
+    and the host interrupt line are raised."""
+    board, host = await start_chip(dut)
+    data = b"\x0f\x0f"            # frame bits of 0x0F: 0 1111 0000 1
+    slack = 3
+    # 1. byte 1, frame bit 1 (0 -> 1) one clock late
+    segs = uart_segs(data)
+    i = 10 + 0
+    segs[i] = (segs[i][0], 33)
+    segs[i + 1] = (segs[i + 1][0], 31)
+    trig, rec = await run_uart_shadow(dut, board, host, data, segs + [(1, 64)], slack)
+    assert rec["fail"] == 0, ("1-clock skew should be inside the slack", rec)
+    # 2. byte 1, frame bit 5 (1 -> 0) half a bit late
+    segs = uart_segs(data)
+    i = 10 + 4
+    segs[i] = (segs[i][0], 48)
+    segs[i + 1] = (segs[i + 1][0], 16)
+    trig, rec = await run_uart_shadow(dut, board, host, data, segs + [(1, 64)], slack)
+    due = (trig + 64 * (1 + 10 + 5)) & 0xFFFFFFFF
+    assert rec["fail"] == 1 and rec["pins"] == SH_BIT, rec   # V2: SHSTAT.who removed (reads 0)
+    assert rec["time"] == (due + slack) & 0xFFFF, (rec["time"] - trig, due - trig)
+    assert rec["pc"] & 0xFF in (2, 3), hex(rec["pc"])
+    assert (await host.read(K.R_IRQ)) & 0x80 and board.read(11) == 1, "IRQ 7 and the interrupt line"
+    pc_skew = rec["pc"]
+    # 3. byte 1, frame bit 2 (data bit 1 = 1, after a 1) flipped to 0
+    segs = uart_segs(data)
+    segs[10 + 2] = (0, 32)
+    trig, rec = await run_uart_shadow(dut, board, host, data, segs + [(1, 64)], slack)
+    due = (trig + 64 * (1 + 10 + 2)) & 0xFFFFFFFF
+    assert rec["fail"] == 1 and rec["pins"] == SH_BIT, rec   # V2: SHSTAT.who removed (reads 0)
+    assert rec["time"] == (due + slack) & 0xFFFF, (rec["time"] - trig, due - trig)
+    assert rec["pc"] & 0xFF in (2, 3), hex(rec["pc"])
+    dut._log.info(f"skew fault: SHPC {pc_skew:#x}; bit flip: SHTIME = trigger + {rec['time'] - trig}, "
+                  f"SHPC {rec['pc']:#x}")
+    check_no_contention(board)
+
+
+def crc8_bits(bits):
+    crc = 0
+    for b in bits:
+        fb = (crc >> 7 & 1) ^ b
+        crc = (crc << 1) & 0xFF
+        if fb:
+            crc ^= 0x07
+    return crc
+
+
+CRC_FRAME = """
+.program crcframe
+.side_set 1 opt
+.crc width=8 poly=0x07 refout
+    pull side 1 [7]            ; stop bit / idle high; needs a (dummy) word
+    set x, 14 side 0 [5]       ; start bit
+    mov crc, null
+    set y, 7
+data:
+    out pins, 1 crc            ; payload bit: ADOPTED from the wire, fed to the CRC
+    jmp x-- data [6]
+    out pins, 1 crc            ; 16th payload bit
+    mov osr, crc [6]           ; the CRC of what was on the wire
+chk:
+    out pins, 1 noadopt        ; CRC bit: predicted, checked against the wire
+    jmp y-- chk [6]
+"""
+
+
+@cocotb.test()
+async def test_shadow_adopt_crc(dut):
+    """(c) Field adoption: a frame (start bit, 16 payload bits, CRC-8 MSB first, stop bit) with a
+    payload the chip does not know. The shadow program adopts the payload bits from the wire
+    (ADOPT on pin 12, lane 0), runs them through the CRC unit and predicts the CRC field
+    (`noadopt`). The wire leads by 3 clocks (an adopted bit must be on the wire before the lane
+    reads it), so SHSLACK = 7 absorbs the 6 half-cycles at each edge.
+    1. adoption off: the unknown payload is flagged;  2. adoption on, correct CRC: clean;
+    3. adoption on, one CRC bit corrupted: flagged at exactly that bit (+ slack), PC in the CRC loop."""
+    board, host = await start_chip(dut)
+    prog = with_pins(assemble(CRC_FRAME)["crcframe"], out_base=SH_PIN, out_count=1, side_base=SH_PIN,
+                     out_right=1, clkdiv_int=4)
+    payload = [1, 0, 1, 1, 0, 0, 1, 0, 1, 1, 1, 0, 0, 1, 0, 1]
+    crc = crc8_bits(payload)
+    crcbits = [(crc >> (7 - i)) & 1 for i in range(8)]
+    slack = 7
+
+    def frame(cbits):
+        return [(0, 32)] + [(b, 32) for b in payload] + [(b, 32) for b in cbits] + [(1, 96)]
+
+    async def run(adopt, cbits):
+        board.drive(SH_WIRE, 1)
+        await shadow_start(host, prog, [0], slack, adopt=adopt)
+        drv = cocotb.start_soon(drive_cycles(dut, board, SH_WIRE, 29, frame(cbits)))
+        await shadow_go(host)
+        trig = (await host.get_words(1, 1))[0]
+        await drv
+        return trig, await shadow_record(host)
+
+    trig, rec = await run(0, crcbits)
+    assert rec["fail"] == 1 and rec["pins"] == SH_BIT, ("without adoption the payload must differ", rec)
+    trig, rec = await run(SH_BIT, crcbits)
+    assert rec["fail"] == 0, ("adopted payload with a correct CRC", rec)
+    k = next(i for i in range(1, 8) if crcbits[i] == crcbits[i - 1])
+    bad = list(crcbits)
+    bad[k] ^= 1
+    trig, rec = await run(SH_BIT, bad)
+    wire_edge = (trig + 2 * (29 + 32 * (1 + 16 + k))) & 0xFFFFFFFF
+    assert rec["fail"] == 1 and rec["pins"] == SH_BIT, rec   # V2: SHSTAT.who removed (reads 0)
+    assert rec["time"] == (wire_edge + slack) & 0xFFFF, (rec["time"] - trig, wire_edge - trig)
+    assert rec["pc"] & 0xFF in (8, 9), ("the CRC loop", hex(rec["pc"]))
+    check_no_contention(board)
+
+
+@cocotb.test()
+async def test_shadow_concurrent(dut):
+    """(d) The monitor while everything else runs: lane 0 shadows uart_tx (fault in the 3rd
+    byte), lane 1 makes a square wave on uo6 and leaves its loop on `jmp !shfail` (it reports the
+    TIME it saw the flag), the core makes an exact 25-clock square wave on uo0 and raises uo1 when
+    IRQ flag 7 (set by the monitor) appears in FLAGS, and the host reads registers throughout.
+    No square wave moves, the fault is recorded exactly, and lane 1 leaves its loop within its
+    4-clock loop of the record (SHFAIL is a register: one clock after the compare)."""
+    board, host = await start_chip(dut)
+    core = rv_assemble("""
+        li      t0, 1 << 8
+        li      t1, 1 << 15
+        li      t2, 1 << 9
+        addi    DLSET, TIME, 64
+loop:   addi    DL, DL, 25 * 16
+        mv      TGL, t0
+        and     a0, FLAGS, t1
+        beqz    a0, loop
+        mv      SET, t2
+        j       loop
+    """)
+    e8, e14 = [], []
+    r8 = cocotb.start_soon(record_edges(board, 8, e8))
+    await host.core_load(core)
+    data = b"\x0fK\x0f"
+    segs = uart_segs(data)
+    segs[20 + 2] = (0, 32)                      # byte 2, data bit 1 flipped
+    slack = 2
+    board.drive(SH_WIRE, 1)
+    await shadow_start(host, uart_shadow_prog(), list(data), slack, extra="""
+sq:
+    set pins, 3 [1]
+    set pins, 1
+    jmp !shfail sq
+    in time, 32
+    push
+""")
+    drv = cocotb.start_soon(drive_cycles(dut, board, SH_WIRE, 32, segs + [(1, 64)]))
+    r14 = cocotb.start_soon(record_edges(board, 14, e14))
+    await shadow_go(host)
+    reads = 0
+    while not drv.done():
+        assert await host.read(K.R_ID) == 0x4B414952
+        reads += 1
+    words = await host.get_words(1, 2)
+    await ClockCycles(dut.clk, 300)
+    r8.kill()
+    r14.kill()
+    rec = await shadow_record(host)
+    trig, seen = words
+    due = (trig + 64 * (1 + 20 + 2)) & 0xFFFFFFFF
+    assert rec["fail"] == 1 and rec["pins"] == SH_BIT and rec["time"] == (due + slack) & 0xFFFF, \
+        (rec, rec["time"] - trig, due - trig)
+    lat = (seen - rec["time"]) & 0xFFFF
+    assert 7 <= lat <= 14, ("lane 1 saw shfail", lat)
+    assert board.read(9) == 1, "the core saw IRQ 7 in FLAGS"
+    gaps8 = {round((b - a) * 1000 / CLK_PS) for a, b in zip(e8, e8[1:])}
+    assert len(e8) > 100 and gaps8 == {25}, (len(e8), gaps8)
+    gaps14 = [round((b - a) * 1000 / CLK_PS) for a, b in zip(e14, e14[1:])]
+    assert len(gaps14) > 100 and set(gaps14) == {2}, sorted(set(gaps14))
+    st = await host.core_status()
+    assert st["run"] and not st["late"] and not st["mem_error"], st
+    dut._log.info(f"{reads} host reads during the run; lane 1 square wave: {len(e14)} edges; "
+                  f"lane 1 TIME after SHTIME: {lat} half-cycles")
+    check_no_contention(board)
+
+
+def ws2812_prog():
+    div = CLK_HZ / (800_000 * 10)
+    return with_pins(PICO["ws2812"], side_base=SH_PIN, out_right=0, autopull=1, pull_thresh=24, join=1,
+                     clkdiv_int=int(div), clkdiv_frac=int(round((div % 1) * 256)), ddr=1)
+
+
+def pio_reference(prog, words, halves, frac_delta=0):
+    """The waveform real PIO would put on the pin, from the cycle-accurate model of PIO
+    behaviour (sw/kairos/model.py, plain PIO words): the official program drives pin 12 normally,
+    the same trigger runs on lane 1, and the pin is recorded every half-cycle from the trigger's
+    first half. frac_delta changes the reference's clock divider (a PIO that runs differently)."""
+    import copy
+    from kairos.host import Recorder
+    p = copy.deepcopy(prog)
+    p.config["clkdiv_frac"] += frac_delta
+    rec = Recorder()
+    k = Kairos(rec)
+    k.load(p, 0, offset=0)
+    k.load(trig_prog(), 1, offset=0)
+    k.exec(1, one_word("set pins, 0"))
+    for w in words:
+        k.lw(0, K.L_TXF, w)
+    k.start([0, 1])
+    chip = K.Chip()
+    for a, v in rec.ops:
+        chip.cycle(we=True, addr=a, wdata=v)
+    lv = []
+    trig_at = None
+    while trig_at is None or len(lv) - trig_at < halves:
+        outs = chip.cycle()
+        for uo, _, _ in outs:
+            lv.append((uo >> 4) & 1)
+            if trig_at is None and uo >> 5 & 1:
+                trig_at = len(lv) - 1
+    return lv[trig_at:trig_at + halves]
+
+
+@cocotb.test()
+async def test_shadow_pio_oracle(dut):
+    """Demo: an unmodified official Raspberry Pi example (ws2812.pio, 800 kHz, divider 7.5 with
+    half-cycle timing) is the shadow reference for traffic generated by the model of real PIO
+    behaviour, replayed onto ui4 half-cycle by half-cycle (what the demo board's RP2350 PIO would
+    send from the same clock). Identical PIO: no difference with SHSLACK = 0. A reference PIO whose
+    divider differs by 1/256: flagged at exactly the first half-cycle the two waveforms differ."""
+    board, host = await start_chip(dut)
+    prog = ws2812_prog()
+    words = [c << 8 for c in (0x102030, 0xFF00AA, 0x0F0F0F)]
+    H = 2 * 75 * 72 + 400
+    good = pio_reference(prog, words, H)
+    bad = pio_reference(prog, words, H, frac_delta=1)
+    first = next(h for h in range(H) if good[h] != bad[h])
+
+    async def replay(ref):
+        await RisingEdge(board.net(TRIG_PIN))
+        await Timer(CLK_PS // 10, unit="ps")
+        for lvl in ref:
+            board.drive(SH_WIRE, lvl)
+            await Timer(CLK_PS // 2, unit="ps")
+
+    results = []
+    for ref in (good, bad):
+        board.drive(SH_WIRE, 0)
+        await shadow_start(host, prog, words, 0, idle_high=False)
+        drv = cocotb.start_soon(replay(ref))
+        await shadow_go(host)
+        trig = (await host.get_words(1, 1))[0]
+        await drv
+        results.append((trig, await shadow_record(host)))
+    (t0, r0), (t1, r1) = results
+    assert r0["fail"] == 0, ("official ws2812 vs the PIO model: identical", r0)
+    assert r1["fail"] == 1 and r1["pins"] == SH_BIT, r1
+    assert r1["time"] == (t1 + first) & 0xFFFF, (r1["time"] - t1, first)
+    dut._log.info(f"different divider: first differing half-cycle {first} after the trigger "
+                  f"({first / 2:.1f} clocks), flagged at exactly that half-cycle; SHPC {r1['pc']:#x}")
     check_no_contention(board)

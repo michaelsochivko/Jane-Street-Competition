@@ -10,7 +10,9 @@ unchanged) plus the Kairos extensions described in docs/ARCHITECTURE.md.
 Kairos syntax summary
   conditions   jmp/wait [!]x==y x<y match crcok nextbit txempty rxfull isrfull
                stuffdue alarm timedout stufferr biterr manidle edge irq0..7 pin0..7
-  flags        timeout at crc nrzi stuff man   (written after the operands)
+  flags        timeout at crc nrzi stuff man noadopt   (written after the operands)
+  shadow       jmp/wait [!]shfail   (condition table 2: word bit 28); `noadopt` on a 1-bit
+               `out pins, 1` keeps the OSR's bit even if the pin is in the ADOPT mask
   registers    mov dest: crc check mask match tmo alarm coder
                mov src : crc time edge check mask match alarm flags
                in  src : time edge
@@ -19,6 +21,7 @@ Kairos syntax summary
                .status .break   (see the README for details)
 """
 import re
+import sys
 
 PIO_JMP = {"": 0, "!x": 1, "x--": 2, "!y": 3, "y--": 4, "x!=y": 5, "pin": 6, "!osre": 7}
 EXT_COND = {"x==y": 1, "x<y": 2, "match": 3, "crcok": 4, "nextbit": 5, "txempty": 6, "rxfull": 7,
@@ -36,7 +39,8 @@ MAX_WORDS = 256
 MOV_XSRC = {"crc": 0, "time": 1, "edge": 2, "check": 3, "mask": 4, "match": 5, "alarm": 6, "flags": 7}
 SET_DST = {"pins": 0, "x": 1, "y": 2, "pindirs": 4}
 FLAG_BITS = {"timeout": 7, "at": 6}
-CODER_FLAGS = {"crc": 5, "nrzi": 4, "stuff": 3, "man": 2}
+CODER_FLAGS = {"crc": 5, "nrzi": 4, "stuff": 3, "man": 2, "noadopt": 1}
+COND2 = {"shfail": 1}        # second condition table, selected by word bit 28
 
 PIN_NAMES = {}
 for _i in range(8):
@@ -66,6 +70,8 @@ class Program:
         self.sideset_pindirs = False
         self.config = {}         # field -> value, applied by the loader
         self.lines = []          # (address, source line) for listings
+        self.warnings = []       # assembler warnings (also printed to stderr)
+        self._nocount = {}       # .pins field given without a count -> source line
 
     def __repr__(self):
         return f"<Program {self.name}: {len(self.words)} words>"
@@ -218,10 +224,14 @@ def _directive(prog, d, rest, addr, lineno):
                 cfg["out_base"] = _pin(vals[0], D)
                 if len(vals) > 1:
                     cfg["out_count"] = _num(vals[1], D)
+                else:
+                    prog._nocount["out"] = lineno
             elif k == "set":
                 cfg["set_base"] = _pin(vals[0], D)
                 if len(vals) > 1:
                     cfg["set_count"] = _num(vals[1], D)
+                else:
+                    prog._nocount["set"] = lineno
             elif k == "in":
                 cfg["in_base"] = _pin(vals[0], D)
             elif k == "side":
@@ -301,7 +311,18 @@ def _status(cfg, low, D):
         cfg["status_n"] = _num(nums[-1], D)
 
 
+def _warn(prog, msg):
+    prog.warnings.append(msg)
+    print(f"kairos.asm: warning: program {prog.name}: {msg}", file=sys.stderr)
+
+
 def _finish(prog, pending):
+    # A pin group given as `.pins out=uio3` (no `,count`) keeps a count of 0 unless `.out n` /
+    # `.set n` sets it elsewhere: `out pins` / `set pins` then drive nothing, silently.
+    for field, lineno in prog._nocount.items():
+        if not prog.config.get(field + "_count", 0):
+            _warn(prog, f"line {lineno}: `.pins {field}=` has no pin count (write `{field}=<base>,<count>`); "
+                        f"the {field} pin count is 0, so `{field} pins` and `{field} pindirs` change no pin")
     if prog.wrap_target is None:
         prog.wrap_target = 0
     if prog.wrap is None or prog.wrap < 0:
@@ -367,6 +388,7 @@ def _encode(prog, text):
     if op == "nop":
         op, al, a = "mov", ["y", "y"], ["y", "y"]
 
+    c2 = False
     if op == "jmp":
         toks = args.replace(",", " ").split()
         cond = toks[0].lower() if len(toks) > 1 else ""
@@ -378,6 +400,9 @@ def _encode(prog, text):
             c = cond[1:] if inv else cond
             if c == "pin":
                 hi, code = 6, 0
+            elif c in COND2:
+                hi, code = 0, COND2[c]
+                c2 = True
             elif c in EXT_COND:
                 hi, code = 0, EXT_COND[c]
             else:
@@ -386,7 +411,7 @@ def _encode(prog, text):
             E |= code
         if not 0 <= dest < MAX_WORDS:
             raise AsmError(f"jump target {dest} out of range")
-        word = (0 << 13) | (hi << 5) | (dest & 0x1F) | (dest >> 5) << 24
+        word = (0 << 13) | (hi << 5) | (dest & 0x1F) | (dest >> 5) << 24 | c2 << 28
     elif op == "wait":
         toks = args.replace(",", " ").replace("+", " + ").split()
         lt = [t.lower() for t in toks]
@@ -394,10 +419,14 @@ def _encode(prog, text):
             c = lt[0]
             inv = c.startswith("!")
             c = c[1:] if inv else c
-            if c not in EXT_COND:
+            if c in COND2:
+                E |= inv << 5 | COND2[c]
+                word = (1 << 13) | 1 << 28
+            elif c not in EXT_COND:
                 raise AsmError(f"unknown wait condition {lt[0]}")
-            E |= inv << 5 | EXT_COND[c]
-            word = (1 << 13)
+            else:
+                E |= inv << 5 | EXT_COND[c]
+                word = (1 << 13)
         else:
             pol = _num(toks[0], D)
             src = lt[1]
@@ -537,6 +566,7 @@ def _irq_index(lt, D):
 # ---------------------------------------------------------------------- disassembler
 _JMP_N = {v: k for k, v in PIO_JMP.items()}
 _COND_N = {v: k for k, v in EXT_COND.items()}
+_COND2_N = {v: k for k, v in COND2.items()}
 _IN_N = {v: k for k, v in IN_SRC.items()}
 _OUT_N = {v: k for k, v in OUT_DST.items()}
 _MD_N = {v: k for k, v in MOV_DST.items()}
@@ -557,14 +587,14 @@ def disasm(word, sideset_bits=0, sideset_opt=False):
     if op == 0:
         code, inv = E & 0x1F, E >> 5 & 1
         if code:
-            c = ("!" if inv else "") + _COND_N[code] + " "
+            c = ("!" if inv else "") + (_COND2_N.get(code, "?") if F >> 4 & 1 else _COND_N[code]) + " "
         else:
             c = (("!" if inv else "") + _JMP_N[arg >> 5 & 7] + " ") if (arg >> 5 & 7) or inv else ""
         s = f"jmp {c}{(F & 7) << 5 | arg & 0x1F}"
     elif op == 1:
         code, inv = E & 0x1F, E >> 5 & 1
         if code:
-            s = "wait " + ("!" if inv else "") + _COND_N[code]
+            s = "wait " + ("!" if inv else "") + (_COND2_N.get(code, "?") if F >> 4 & 1 else _COND_N[code])
         else:
             src = ("gpio", "pin", "irq", "jmppin")[arg >> 5 & 3]
             if src == "irq":

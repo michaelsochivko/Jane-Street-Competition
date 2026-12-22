@@ -26,11 +26,20 @@ MUTANTS = [
     ("slot_exact", "lane", "kairos_lane.v", "wire        dt_edge   = (&dt[30:2]) && (dt[1] || alarm[0]);", "wire        dt_edge   = (&dt[30:3]) && (dt[1] || alarm[0]);"),
     ("open_drain", "core", "kairos_core.v", "pad_state = {(oe & ~od) | (oe & od & ~v[7:0]), v[15:8], v[7:0] & ~od};", "pad_state = {(oe & ~od) | (oe & od & ~v[7:0]), v[15:8], v[7:0]};"),
     ("reset_oe", "core", "kairos_core.v", "pin_out <= 32'd0; pin_oe <= 8'd0; pa <= 24'd0;", "pin_out <= 32'd0; pin_oe <= 8'd0; pa <= 24'hFF0000;"),
-    ("reset_oe_neg", "core", "kairos_core.v", "      n1 <= 24'd0;\n      pb <= 24'd0;", "      n1 <= 24'd0;\n      pb <= 24'h010000;"),
+    ("reset_oe_neg", "core", "kairos_core.v", "      wn1 <= 24'd0;\n      pb <= 24'd0;", "      wn1 <= 24'd0;\n      pb <= 24'h010000;"),
     ("pad_both_edges", "core", "kairos_core.v", "always @(negedge clk or negedge rst_nn) begin", "always @(posedge clk or negedge rst_nn) begin"),
     ("core_drives_od", "core", "kairos_core.v", "      pa <= pad_state(val_h0, oe_h0, cfg_oinv, cfg_od) ^ pb;", "      pa <= (pad_state(val_h0, oe_h0, cfg_oinv, cfg_od) | {16'd0, c_pm[7:0] & c_pv[7:0]}) ^ pb;"),
     ("mem_write_grant", "core", "kairos_core.v", "wire        g_w    = mp_w && !c_req;", "wire        g_w    = mp_w;"),
     ("mem_read_grant", "core", "kairos_core.v", "wire        g_r    = mp_r && !c_req;", "wire        g_r    = mp_r;"),
+    # shadow-execution monitor
+    ("sh_stale_compare", "shadow", "kairos_core.v", "wire [15:0] sh_mm_b = sh_diff(wp2,", "wire [15:0] sh_mm_b = sh_diff(wp1,"),
+    # V1: no uio compare, so the old sh_no_oe_gate mutant has nothing to mutate; replaced by a pin-pairing bug
+    ("sh_wrong_pair", "shadow", "kairos_core.v", "(w[15:8] ^ s[15:8] ^ iv[15:8])", "(w[15:8] ^ {s[14:8], s[15]} ^ iv[15:8])"),
+    ("sh_n_chain_short", "shadow", "kairos_core.v", "      wn3 <= wn2;", "      wn3 <= wn1;"),
+    ("sh_record_moves", "core", "kairos_core.v", "      if (sh_new) begin\n        sh_fail <= 1'b1;", "      if (sh_fa || sh_fb) begin\n        sh_fail <= 1'b1;"),
+    ("sh_flag_cleared", "core", "kairos_core.v", "      if (w_shclr) begin", "      if (w_shclr || w_ctrl) begin"),
+    ("sh_spurious_fail", "core", "kairos_core.v", "wire        sh_new = !sh_fail && (sh_fa || sh_fb);", "wire        sh_new = !sh_fail && (sh_fa || sh_fb || w_ctrl);"),
+    ("sh_pins_unmasked", "core", "kairos_core.v", "sh_diff = {m[15:8] & (w[15:8]", "sh_diff = {(w[15:8]"),
 ]
 
 

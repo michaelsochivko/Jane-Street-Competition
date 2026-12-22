@@ -39,13 +39,15 @@ NCELL = 2
 ID_VALUE = 0x4B414952   # "KAIR"
 VERSION = 0x00040000
 # What each lane has: lh = log2 of the FIFO words per direction, then the optional units.
-LANE_CFG = [dict(lh=2, crc=1, edge=1, slot=1, manrx=1, match=1),
-            dict(lh=1, crc=0, edge=0, slot=0, manrx=0, match=0)]
+LANE_CFG = [dict(lh=2, crc=1, edge=1, slot=1, manrx=1, match=1, adopt=1),
+            dict(lh=1, crc=0, edge=0, slot=0, manrx=0, match=0, adopt=0)]
 PINMASK = 0xFF00FFFF    # pins a lane can write: 0-15 (pads) and 24-31 (virtual)
 
 R_ID, R_CTRL, R_FSTAT, R_FDEBUG, R_FLEVEL, R_IRQ, R_IRQ_FORCE, R_INTE = range(8)
 R_TIME, R_PADS_IN, R_PADS_OUT, R_PADS_OE, R_VERSION, R_CSTAT = 8, 9, 10, 11, 12, 13
 R_PINCFG, R_CELL, R_LANE, LANE_STRIDE, R_IMEM, R_MEM = 0x010, 0x020, 0x040, 0x20, 0x100, 0x400
+# Shadow-execution monitor (see CHANGES.md / docs/SHADOW.md)
+R_SHMASK, R_SHCTRL, R_ADOPT, R_SHSTAT, R_SHTIME, R_SHPINS, R_SHPC = range(0x014, 0x01B)
 CTRL_CORE = 4           # CTRL bit 2: the core runs
 # CSTAT: [0] run [1] halted [2] illegal instruction [3] LATE [4] MEMERR (write 1 to clear)
 #        [5] a host memory access is waiting [6] the read-ahead word is there [24:16] pc (word)
@@ -61,6 +63,7 @@ L_OUTMASK, L_SETMASK, L_SSMASK = 0x1A, 0x1B, 0x1C
 C_PIO, C_XEQY, C_XLTY, C_MATCH, C_CRCOK, C_NEXTBIT, C_TXEMPTY, C_RXFULL = range(8)
 C_ISRFULL, C_STUFFDUE, C_ALARM, C_TIMEOUT, C_STUFFERR, C_BITERR, C_MANIDLE, C_EDGE = range(8, 16)
 C_IRQ0, C_PIN0 = 16, 24
+C2_SHFAIL = 1           # second condition table (instruction word bit 28): 1 = shfail
 
 
 def rev32(v):
@@ -398,6 +401,8 @@ class Exec:
                 t = bool(self.v["pins"] >> (l.execctrl >> 24 & 0x1F) & 1)
             else:
                 t = l.osc < l.thresh(True)
+        elif self.F >> 4 & 1:
+            t = code == C2_SHFAIL and self.v["shfail"]
         else:
             t = self.cond(code)
         if t ^ bool(E >> 5 & 1):
@@ -407,7 +412,8 @@ class Exec:
         l, E, a, v = self.l, self.E, self.arg, self.v
         code = E & 0x1F
         if code:
-            self.stall = not (self.cond(code) ^ bool(E >> 5 & 1))
+            c = (code == C2_SHFAIL and self.v["shfail"]) if self.F >> 4 & 1 else self.cond(code)
+            self.stall = not (c ^ bool(E >> 5 & 1))
             if self.stall:
                 self.fx.pop("clr_flags", None)
             return
@@ -508,6 +514,12 @@ class Exec:
             else:
                 data, osr = osr >> (32 - n), (osr << n) & M32
             osc = min(32, osc + n)
+            ob = l.pinctrl & 0x1F
+            if (l.feat.get("adopt") and dest == 0 and n == 1 and not E >> 1 & 1 and ob < 16
+                    and self.v["adopt"] >> ob & 1):
+                # shadow adoption: the data bit is the wire's, not the OSR's
+                l.chip.n_adopt += (data ^ self.v["pins"] >> ob) & 1    # statistics only
+                data = (data & ~1) | (self.v["pins"] >> ob & 1)
             if n == 1 and S:
                 run, last = coder >> 4 & 0xF, coder >> 2 & 1
                 run = (run + 1 if data else 0) if mode == 0 else (run + 1 if data == last else 1)
@@ -702,6 +714,13 @@ class Chip:
         self.p1 = self.p2 = self.n2 = self.n3 = 0
         self.step_req = 0
         self.last_pins = 0
+        # shadow monitor
+        self.sh_mask = self.sh_ctrl = self.sh_adopt = 0
+        self.sh_fail, self.sh_run = False, 0
+        self.sh_time = self.sh_pins = self.sh_who = self.sh_pc = 0
+        self.n_adopt = 0                        # statistics: adopted bits that differed from the OSR's
+        self.sh_own = [0] * 16                  # last writer of pins 0-15
+        self.wq1 = self.wq2 = ((0, 0, 0), (0, 0, 0))   # would-drive pads of the last two cycles
         self.trace = None                       # set to a list to record one line per lane tick
 
     # ---- pins ----------------------------------------------------------------------------
@@ -736,9 +755,23 @@ class Chip:
         oe &= 0xFF
         return (v >> 8, v & 0xFF & ~od, (oe & ~od) | (oe & od & ~v & 0xFF))
 
-    def outputs(self):
-        """Pad outputs for both halves of the cycle: [(uo, uio_out, uio_oe), ...]."""
+    def would(self):
+        """Pads the engines mean to drive in both halves of the cycle."""
         return [self.pad0, self.pad_state(self.pin_out, self.pin_oe)]
+
+    def outputs(self):
+        """Pad outputs for both halves of the cycle: [(uo, uio_out, uio_oe), ...].
+        Pins in SHMASK are withheld: a uo pad shows 0, a uio pad is not enabled."""
+        m = self.sh_mask
+        return [(uo & ~(m >> 8) & 0xFF, uio, oe & ~m & 0xFF) for uo, uio, oe in self.would()]
+
+    def shadow_diff(self, w, s, inv):
+        """Pins (0-15) whose wire sample s (24-bit synchronised raw) differs from the would-drive
+        pads w = (uo, uio_out, uio_oe): uio k when driven, uo k against ui k."""
+        m = self.sh_mask
+        uo, uio, oe = w
+        wire = s ^ inv
+        return (m & 0xFF & oe & (uio ^ wire)) | ((m >> 8) & (uo ^ (wire >> 16)) & 0xFF) << 8
 
     # ---- host bus ----------------------------------------------------------------------------
     def read(self, addr):
@@ -747,6 +780,20 @@ class Chip:
         a = addr & 0xFFF
         if R_MEM <= a < R_MEM + MEM_WORDS:
             return self.mcap
+        if a == R_SHMASK:
+            return self.sh_mask
+        if a == R_SHCTRL:
+            return self.sh_ctrl
+        if a == R_ADOPT:
+            return self.sh_adopt
+        if a == R_SHSTAT:
+            return int(self.sh_fail) | self.sh_run << 8 | self.sh_who << 16
+        if a == R_SHTIME:
+            return self.sh_time
+        if a == R_SHPINS:
+            return self.sh_pins
+        if a == R_SHPC:
+            return self.sh_pc
         if a == R_CSTAT:
             c = self.core
             return ((self.ctrl_en >> 2 & 1) | c.halted << 1 | c.illegal << 2 | c.late << 3 |
@@ -809,14 +856,27 @@ class Chip:
             uio_in_n = uio_in
         T = self.time
         inv = self.cfg_bits(1) & 0xFFFFFF
-        raw_p = ((uio_in & 0xFF) | outs[1][0] << 8 | (ui_in & 0xFF) << 16) ^ inv
-        raw_n = ((uio_in_n & 0xFF) | outs[0][0] << 8 | (ui_in_n & 0xFF) << 16) ^ inv
+        wd = self.would()
+        mh = self.sh_mask >> 8 & 0xFF          # a withheld uo pin k reads ui k
+        raw_p = ((uio_in & 0xFF) | (outs[1][0] | ui_in & mh) << 8 | (ui_in & 0xFF) << 16) ^ inv
+        raw_n = ((uio_in_n & 0xFF) | (outs[0][0] | ui_in_n & mh) << 8 | (ui_in_n & 0xFF) << 16) ^ inv
+        # shadow monitor: compare the samples of two cycles ago with what was meant then
+        sh_pc0 = (self.core_xpc & 0x1FF) << 16 | self.lanes[1].pc << 8 | self.lanes[0].pc
+        mm_a = self.shadow_diff(self.wq2[0], self.n3, inv)
+        mm_b = self.shadow_diff(self.wq2[1], self.p2, inv)
+        slack = self.sh_ctrl & 0xF
+        run_a = min(self.sh_run + 1, 31) if mm_a else 0
+        run_b = min(run_a + 1, 31) if mm_b else 0
+        fa, fb = bool(mm_a) and run_a > slack, bool(mm_b) and run_b > slack
+        sh_new = not self.sh_fail and (fa or fb)
+        sh_irq = 1 << (self.sh_ctrl >> 4 & 7) if sh_new and self.sh_ctrl >> 7 & 1 else 0
         vv = self.virt()
         pins = (self.p2 & 0xFFFFFF) | vv << 24
         n3f = (self.n3 & 0xFFFFFF) | vv << 24
         comb = self.cells(pins)
         self.last_pins = pins
-        view = {"pins": pins, "p2": pins, "n3": n3f, "irq": self.irq, "time": T, "step": False}
+        view = {"pins": pins, "p2": pins, "n3": n3f, "irq": self.irq, "time": T, "step": False,
+                "shfail": self.sh_fail, "adopt": self.sh_adopt}
         a = addr & 0xFFF
         in_lane = R_LANE <= a < R_LANE + NLANES * LANE_STRIDE
         a_lane, a_off = (a - R_LANE) // LANE_STRIDE, (a - R_LANE) % LANE_STRIDE
@@ -890,6 +950,7 @@ class Chip:
         # then lane 0 < lane 1 < core < logic cells
         po, poe = self.pin_out, self.pin_oe & 0xFF
         hv_w = ho_w = 0                 # pins whose last write this cycle lands half a cycle late
+        own = list(self.sh_own)
         irq_set = irq_clr = 0
         fd_events = fd_clear = 0
         for i, eff in enumerate(effs):
@@ -908,6 +969,9 @@ class Chip:
                 m, val, isdir = eff["ss"]
                 writes.append((bool(isdir), m, val, h))
             for isdir, m, val, hh in writes:
+                for p in range(16):
+                    if (m >> p & 1) and (not isdir or p < 8):
+                        own[p] = i
                 if isdir:
                     m &= 0xFF
                     poe = (poe & ~m) | (val & m)
@@ -924,6 +988,9 @@ class Chip:
                 fd_events |= 1 << i
         if "pw" in cev:                 # the core writes whole cycles only
             m, val = cev["pw"]
+            for p in range(16):
+                if m >> p & 1 or (p < 8 and m >> (16 + p) & 1):
+                    own[p] = 2
             mo = (m >> 16) & 0xFF
             poe = (poe & ~mo) | ((val >> 16) & mo)
             ho_w &= ~mo
@@ -940,6 +1007,7 @@ class Chip:
                 p = w0 >> 27
                 po = (po & ~(1 << p)) | (comb >> k & 1) << p
                 hv_w &= ~(1 << p)
+                own[p] = 3
 
         # lane-local state that is updated at the end of the cycle
         for i, (l, eff) in enumerate(zip(self.lanes, effs)):
@@ -1021,6 +1089,7 @@ class Chip:
         new_ctrl = self.ctrl_en & ~halts
         self.step_req = 0
         pincfg_old = list(self.pincfg)
+        new_shmask, new_shctrl, new_adopt = self.sh_mask, self.sh_ctrl, self.sh_adopt
         if we:
             if a == R_CTRL:
                 newly = wdata & ~self.ctrl_en
@@ -1046,6 +1115,12 @@ class Chip:
                 host_set = wdata & 0xFF
             elif a == R_INTE:
                 self.inte = wdata & 0xFF
+            elif a == R_SHMASK:
+                new_shmask = wdata & 0xFF00     # V1: pins 8-15 only
+            elif a == R_SHCTRL:
+                new_shctrl = wdata & 0xFF
+            elif a == R_ADOPT:
+                new_adopt = wdata & 0xFF00
             elif R_PINCFG <= a < R_PINCFG + 4:
                 self.pincfg[a - R_PINCFG] = wdata & 0x77777777
             elif R_CELL <= a < R_CELL + 2 * NCELL:
@@ -1060,7 +1135,21 @@ class Chip:
         self.fdebug = ((self.fdebug & ~fd_clear) | fd_events) & 0x03030303
 
         # registers that update at the clock edge
-        self.irq = ((self.irq & ~irq_clr & ~host_clr) | irq_set | host_set) & 0xFF
+        self.irq = ((self.irq & ~irq_clr & ~host_clr) | irq_set | host_set | sh_irq) & 0xFF
+        # shadow monitor state
+        if sh_new:
+            mm = mm_a if fa else mm_b
+            low = (mm & -mm).bit_length() - 1
+            self.sh_fail = True
+            self.sh_time = (T - (4 if fa else 3)) & 0xFFFF     # V2: TIME low 16 bits
+            self.sh_pins, self.sh_who, self.sh_pc = mm, 0, sh_pc0 & 0xFF   # V2: no owner, lane 0 PC only
+        self.sh_run = run_b
+        if we and a == R_SHSTAT and wdata & 1:
+            self.sh_fail, self.sh_run = False, 0
+            self.sh_time = self.sh_pins = self.sh_who = self.sh_pc = 0
+        self.sh_own = [0] * 16                # V2: owner tracking removed
+        self.wq2, self.wq1 = self.wq1, tuple((w[0], 0, 0) for w in wd[:2])   # V1: uo bank only
+        self.sh_mask, self.sh_ctrl, self.sh_adopt = new_shmask, new_shctrl, new_adopt
         self.ctrl_en = new_ctrl
         # first-half pad values of the next cycle: pins written half a cycle
         # late keep their old value until the falling edge
@@ -1146,7 +1235,7 @@ class Chip:
         elif o == L_ADDR:
             l.pc = v & 0xFF
         elif o == L_INSTR:
-            l.exec_pending, l.exec_instr = True, v & 0x0FFFFFFF
+            l.exec_pending, l.exec_instr = True, v & 0x1FFFFFFF
         elif o == L_PINCTRL:
             l.pinctrl = v & 0xE00FFFFF
         elif o == L_XCTRL:

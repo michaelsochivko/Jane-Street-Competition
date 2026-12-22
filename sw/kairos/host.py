@@ -92,6 +92,27 @@ class Kairos:
         """Read n words of the core's memory (needs a transport that can read)."""
         return [self.read(K.R_MEM + ((addr + i) % K.MEM_WORDS)) for i in range(n)]
 
+    def guarded(self, fn, tries=16):
+        """Run fn() -- a group of host reads that must be consistent with each other, such as an
+        event count and the ring words it covers -- under the MEMERR check, and repeat the whole
+        group until no access was lost. While the core holds the memory port longer than the
+        bridge waits (64 clocks), a host memory read returns a stale word and sets CSTAT.MEMERR;
+        retrying only the read that failed is not enough, because the other reads of the group
+        may then describe a different moment. Returns fn()'s value; self.last_retries counts the
+        repeats. Raises RuntimeError if every try lost an access."""
+        for i in range(tries):
+            self.write(K.R_CSTAT, K.CS_MEMERR)
+            r = fn()
+            if not self.read(K.R_CSTAT) & K.CS_MEMERR:
+                self.last_retries = i
+                return r
+        raise RuntimeError(f"core memory read lost {tries} times in a row (MEMERR); the core program "
+                           "holds the memory port too long for the host bridge")
+
+    def mem_read_checked(self, addr, n=1, tries=16):
+        """mem_read() under the MEMERR check (see guarded())."""
+        return self.guarded(lambda: self.mem_read(addr, n), tries)
+
     def irq_set(self, mask):
         """Set IRQ flags (the lanes and the core see them)."""
         self.write(K.R_IRQ_FORCE, mask)
@@ -233,6 +254,31 @@ class Kairos:
         self.lw(lane, K.L_CLKDIV, i << 16 | (int(round((div - i) * 256)) & 0xFF) << 8)
 
     # ---- pins ------------------------------------------------------------------------------
+    # ---- shadow-execution monitor ----------------------------------------------------------
+    def shadow(self, pins, slack=0, irq=None, adopt=0):
+        """Put pins (list of 0-15) in shadow: the engines' writes to them are withheld from the
+        pads and compared every clock half with the wire (uio k with uio_in k while the engine
+        enables it; uo k with ui k). slack: mismatching half-cycles tolerated in a row (0-15).
+        irq: IRQ flag (0-7) to raise on the first failure. adopt: pins (list) whose 1-bit
+        `out pins, 1` in lane 0 takes its data bit from the wire. Clears the record."""
+        m = sum(1 << p for p in pins)
+        self.write(K.R_SHMASK, m)
+        self.write(K.R_ADOPT, sum(1 << p for p in adopt) if adopt else 0)
+        self.write(K.R_SHCTRL, (slack & 15) | ((0x80 | (irq & 7) << 4) if irq is not None else 0))
+        self.write(K.R_SHSTAT, 1)
+
+    def shadow_clear(self):
+        self.write(K.R_SHSTAT, 1)
+
+    def shadow_result(self):
+        """The first-mismatch record: fail, time (TIME of the half-cycle flagged; the difference
+        began `slack` half-cycles earlier), pins, who (0 lane 0, 1 lane 1, 2 core, 3 cell: last
+        writer of the lowest differing pin), pc = (lane 0, lane 1, core word address)."""
+        st = self.read(K.R_SHSTAT)
+        pc = self.read(K.R_SHPC)
+        return dict(fail=bool(st & 1), time=self.read(K.R_SHTIME), pins=self.read(K.R_SHPINS),
+                    who=st >> 16 & 3, pc=(pc & 0xFF, pc >> 8 & 0xFF, pc >> 16 & 0x1FF))
+
     def pin_config(self, pin, out_inv=0, in_inv=0, open_drain=0, bypass=0):
         reg = K.R_PINCFG + (pin >> 3)
         sh = (pin & 7) * 4

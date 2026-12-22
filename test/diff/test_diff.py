@@ -43,7 +43,8 @@ def lane_reg(n, off):
 
 
 READABLE = [K.R_ID, K.R_CTRL, K.R_FSTAT, K.R_FDEBUG, K.R_FLEVEL, K.R_IRQ, K.R_INTE, K.R_TIME,
-            K.R_PADS_IN, K.R_PADS_OUT, K.R_PADS_OE, K.R_VERSION, K.R_CSTAT, K.R_CSTAT] + \
+            K.R_PADS_IN, K.R_PADS_OUT, K.R_PADS_OE, K.R_VERSION, K.R_CSTAT, K.R_CSTAT,
+            K.R_SHMASK, K.R_SHCTRL, K.R_ADOPT, K.R_SHSTAT, K.R_SHSTAT, K.R_SHTIME, K.R_SHPINS, K.R_SHPC] + \
            [lane_reg(n, o) for n in range(LANES) for o in
             (K.L_ADDR, K.L_INSTR, K.L_STATUS, K.L_X, K.L_Y, K.L_ISR, K.L_OSR, K.L_EDGE,
              K.L_CRC)]
@@ -65,7 +66,7 @@ def rand_instr(rng):
         E = rng.randrange(256)
         if op == 0:
             E &= 0x3F                           # JMP: no T/AT meaning
-    F = rng.randrange(16) << 4                  # bits 31:28 are ignored by the chip
+    F = rng.randrange(16) << 4                  # bits 31:29 are ignored; bit 28 = JMP/WAIT condition table 2 (shfail)
     if op == 0 and rng.random() < 0.5:
         F |= rng.randrange(8)                   # far jump
     if op == 5 and rng.random() < 0.05:
@@ -321,7 +322,15 @@ def _rand_host_op(rng):
         return (True, K.R_MEM + rng.randrange(K.MEM_WORDS), rnd_rv(rng), False, rng.random() < 0.2)
     if r < 0.59:    # program store write while the lanes run: the lane holds for a cycle
         return (True, K.R_IMEM + rng.randrange(LANES * K.PMEM_WORDS), rand_instr(rng), False, False)
-    if r < 0.605:
+    if r < 0.62:                   # shadow monitor: mask, slack/IRQ, adopt, clear
+        a = rng.choice([K.R_SHMASK, K.R_SHCTRL, K.R_ADOPT, K.R_SHSTAT, K.R_SHSTAT, K.R_SHSTAT])
+        v = rng.randrange(1 << 32)
+        if a == K.R_SHMASK and rng.random() < 0.5:
+            v = rand_mask(rng, 16)
+        if a == K.R_SHCTRL and rng.random() < 0.5:
+            v = rng.randrange(256) & 0xF3        # small slack is more interesting
+        return (True, a, v, False, False)
+    if r < 0.635:
         off = rng.choice([K.L_OUTMASK, K.L_SETMASK, K.L_SSMASK, K.L_SHIFTCTRL])
         val = rand_mask(rng, 8) if off != K.L_SHIFTCTRL else rng.randrange(1 << 32)
         return (True, lane_reg(rng.randrange(LANES), off), val, False, False)
@@ -333,7 +342,9 @@ NAMES = ("pc", "x", "y", "isr", "osr", "isc", "osc", "delay", "exec", "coder", "
          "check", "mask", "match", "alarm", "tmo", "f_late")
 CNAMES = ("dl", "late", "halted", "illegal", "snap", "evmask", "fmask", "insel_a", "insel_b", "osel", "odsel",
           "evt", "regs_checksum", "x_pc", "tcnt",
-          "mp_w", "mp_r", "mp_addr", "mp_take", "mcap", "mcap_v", "memerr")
+          "mp_w", "mp_r", "mp_addr", "mp_take", "mcap", "mcap_v", "memerr",
+          "sh_mask", "sh_ctrl", "sh_adopt", "sh_fail", "sh_run", "sh_time", "sh_pins", "sh_who", "sh_pc", "sh_own",
+          "sh_would2_p", "sh_would3_n")
 ENAMES = ("exec", "exec_pc", "reg_we", "reg_rd", "reg_val", "mem_we", "mem_addr", "mem_strb", "mem_data",
           "pop", "push", "push_data", "port_busy", "pw_mask", "pw_value", "irq_set", "irq_clr")
 
@@ -358,7 +369,10 @@ def snapshot(dut):
                int(c.osel.value), int(c.odsel.value), int(c.evt.value), rx, int(c.x_pc.value),
                int(c.tcnt.value),
                int(d.mp_w.value), int(d.mp_r.value), int(d.mp_addr.value), int(d.mp_take.value),
-               int(d.mcap.value), int(d.mcap_v.value), int(d.memerr.value)))
+               int(d.mcap.value), int(d.mcap_v.value), int(d.memerr.value),
+               int(d.sh_mask.value), int(d.sh_ctrl.value), int(d.sh_adopt.value), int(d.sh_fail.value),
+               int(d.sh_run.value), int(d.sh_time.value), int(d.sh_pins.value), int(d.sh_who.value),
+               int(d.sh_pc.value), int(d.sh_own.value), int(d.wp2.value), int(d.wn3.value)))
     # what the core does in this cycle
     xf = int(c.x_first.value) & run
     rfwe = int(c.rf_we.value) & run
@@ -388,8 +402,16 @@ def model_snapshot(chip):
     st.append((c.dl, c.late, int(c.halted), int(c.illegal), c.snap, c.evmask, c.fmask, c.insel_a, c.insel_b,
                c.osel, c.odsel, c.evt, rx, chip.core_xpc, c.tcnt,
                int(chip.mp_w), int(chip.mp_r), chip.mp_addr, int(chip.mp_take), chip.mcap, int(chip.mcap_v),
-               int(chip.memerr)))
+               int(chip.memerr),
+               chip.sh_mask, chip.sh_ctrl, chip.sh_adopt, int(chip.sh_fail), chip.sh_run, chip.sh_time,
+               chip.sh_pins, chip.sh_who, chip.sh_pc, sum(o << (2 * p) for p, o in enumerate(chip.sh_own)),
+               pad24(chip.wq2[1]), pad24(chip.wq2[0])))
     return st
+
+
+def pad24(w):
+    uo, uio, oe = w
+    return oe << 16 | uo << 8 | uio
 
 
 def model_events(chip):
@@ -455,11 +477,27 @@ def make_setup(rng, first):
         setup.append((K.R_MEM + a, w))
     for n in range(LANES):
         setup += rand_lane_config(rng, n)
+    if rng.random() < 0.5:          # directed: lane 0 runs 1-bit OUTs to pins 0-15 (shadow adoption)
+        for i in range(32):
+            if rng.random() < 0.7:
+                E = rng.choice([0, 0, 0x20, 0x08, 0x10, 0x28, 0x02, 0x22, rng.randrange(256) & 0x3E])
+                w = E << 16 | 3 << 13 | rng.randrange(32) << 8 | 0x01
+            else:
+                w = rand_instr(rng)
+            setup.append((K.R_IMEM + i, w))
+        setup.append((lane_reg(0, K.L_PINCTRL), (rng.randrange(6) << 29) | (rng.randrange(6) << 26) |
+                      (1 << 20) | (rng.randrange(32) << 15) | (rng.randrange(32) << 10) |
+                      (rng.randrange(32) << 5) | rng.randrange(16)))
+        setup.append((lane_reg(0, K.L_ADDR), 0))
     for k in range(4):
         setup.append((K.R_PINCFG + k, rng.randrange(1 << 32) if rng.random() < 0.5 else 0))
     for k in range(8):              # cells that do not exist ignore the write
         setup.append((K.R_CELL + k, rng.randrange(1 << 32) if rng.random() < 0.5 else 0))
     setup.append((K.R_INTE, rng.randrange(256)))
+    if rng.random() < 0.6:          # the shadow monitor: withheld pins, slack and IRQ, adoption
+        setup.append((K.R_SHMASK, rand_mask(rng, 16) & 0xFFFF))
+        setup.append((K.R_SHCTRL, rng.randrange(256)))
+        setup.append((K.R_ADOPT, rng.choice([0xFFFF, rng.randrange(1 << 16)])))
     setup.append((K.R_CTRL, rng.choice([7, 7, 7, 7, 7, 7, 3, 5, 6, 4])))
     return setup
 
@@ -494,6 +532,7 @@ def rand_pins(rng, ui, uio):
 async def run_one(dut, seed, cycles, log, prev):
     rng = random.Random(seed)
     chip = new_chip(prev)
+    STATS["_na"] = 0
     dut.rst_n.value = 0
     dut.bus_we.value = 0
     dut.bus_rack.value = 0
@@ -557,6 +596,10 @@ async def run_one(dut, seed, cycles, log, prev):
             STATS["host mem grant"] = STATS.get("host mem grant", 0) + int(chip.mp_take)
             STATS["host mem waits"] = STATS.get("host mem waits", 0) + int(chip.mp_w or chip.mp_r)
             STATS["memerr"] = STATS.get("memerr", 0) + int(chip.memerr)
+            STATS["adopted bits that differ"] = STATS.get("adopted bits that differ", 0) + chip.n_adopt - STATS.get("_na", 0)
+            STATS["_na"] = chip.n_adopt
+            STATS["shadow fail"] = STATS.get("shadow fail", 0) + int(chip.sh_fail)
+            STATS["shadow armed"] = STATS.get("shadow armed", 0) + int(chip.sh_mask != 0 and not chip.sh_fail)
         if gs != es:
             for n in range(LANES):
                 for k, nm in enumerate(NAMES):

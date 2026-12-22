@@ -44,8 +44,10 @@ bitloop:
 .wrap
 
 ; ---------------------------------------------------------------------------
-; I2C controller for Fast mode: 5 ticks low and 3 ticks high per bit, lane
-; tick = 1/8 bit. SDA = uio0, SCL = uio1, both open-drain.
+; I2C controller for Fast mode: 5 ticks low and 4 ticks high per bit, lane
+; tick = 1/9 bit (clock divider = clk / (9 x bit rate)). The fourth high tick
+; (progfix, N74) keeps the first SCL pulse after a clock stretch at least 3
+; ticks long; with 3 high ticks it could shrink to about 2. SDA = uio0, SCL = uio1, both open-drain.
 ; TX word: [31] START before, [30] STOP after, [29:21] nine bits (data, ack).
 ; RX word: the nine sampled bits.
 .program i2c_ctl_fm
@@ -56,7 +58,8 @@ next:
     out x, 1                        ; START flag
     out y, 1                        ; STOP flag
     jmp !x bytes
-    set pins, 1        side 1 [2]   ; release SDA and SCL (also a repeated START)
+    set pins, 1               [2]   ; release SDA first (SCL still low): no STOP shape before a
+    nop                side 1 [2]   ; repeated START after a driven-low 9th bit; then SCL (N56 F1)
     wait 1 pin 1                    ; SCL really high
     set pins, 0               [2]   ; SDA falls while SCL is high: START
     nop                side 0 [1]
@@ -66,7 +69,7 @@ bitloop:
     out pins, 1        side 0 [3]   ; data while SCL is low
     nop                side 1       ; release SCL
     wait 1 pin 1                    ; clock stretching
-    in pins, 1                      ; sample SDA
+    in pins, 1                [1]   ; sample SDA; [1]: SCL stays high at least 3 ticks after a stretch
     jmp x-- bitloop    side 0
     jmp !y next
 stopseq:

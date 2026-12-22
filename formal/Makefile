@@ -1,5 +1,5 @@
 # Formal and structural checks. Needs Yosys, SymbiYosys and yices (OSS CAD Suite).
-all: lane core rv structural
+all: lane core shadow rv structural
 
 mutate:
 	python3 mutate.py
@@ -12,6 +12,9 @@ lane:
 core:
 	sby -f core.sby
 
+shadow:
+	sby -f shadow.sby
+
 rv:
 	sby -f rv_core.sby prove
 	sby -f rv_core.sby cover
@@ -19,4 +22,4 @@ rv:
 structural:
 	yosys -q -l structural.log structural.ys
 
-.PHONY: all lane core rv structural mutate
+.PHONY: all lane core shadow rv structural mutate

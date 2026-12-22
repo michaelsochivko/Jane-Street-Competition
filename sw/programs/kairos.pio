@@ -20,7 +20,8 @@ next:
     out x, 1                        ; START flag
     out y, 1                        ; STOP flag
     jmp !x bytes
-    set pins, 1        side 1 [1]   ; release SDA and SCL (also a repeated START)
+    set pins, 1               [1]   ; release SDA first (SCL still low): no STOP shape before a
+    nop                side 1 [1]   ; repeated START after a driven-low 9th bit; then SCL (N56 F1)
     wait 1 pin 1                    ; SCL really high
     set pins, 0               [1]   ; SDA falls while SCL is high: START
     nop                side 0 [1]

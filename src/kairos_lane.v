@@ -27,7 +27,8 @@ module kairos_lane #(
     parameter       HAS_EDGE = 1,    // edge unit and its time stamp
     parameter       HAS_SLOT = 1,    // timed-write slot and ALARM
     parameter       HAS_MANRX = 1,   // Manchester decoder
-    parameter       HAS_MATCH = 1    // MASK and MATCH
+    parameter       HAS_MATCH = 1,   // MASK and MATCH
+    parameter       HAS_ADOPT = 0    // shadow monitor: 1-bit OUT to an adopted pin takes its bit from the wire
 ) (
     input  wire        clk,
     input  wire        rst_n,        // asynchronous, released synchronously
@@ -72,7 +73,10 @@ module kairos_lane #(
     output wire [31:0] rx_head_o,
     output wire        rx_valid,     // RX FIFO not empty
     output wire        tx_afull,     // TX FIFO has exactly one free word
-    output wire        tx_empty
+    output wire        tx_empty,
+    input  wire        shfail,       // shadow monitor: sticky first-mismatch flag (a register in the core)
+    input  wire [15:0] adopt_m,      // shadow monitor: pins whose OUT data bit is taken from the wire
+    output wire [7:0]  pc_o          // current program counter (for the shadow monitor's record)
 );
 
   localparam H = 1 << LH;            // FIFO words per direction
@@ -150,7 +154,7 @@ module kairos_lane #(
   reg [5:0]   isc, osc;
   reg [4:0]   delay;
   reg         exec_pending;
-  reg [27:0]  exec_instr;
+  reg [28:0]  exec_instr;
   reg         stalled, irq_waiting, tmo_active;
   reg [15:0]  tmo_cnt;
   reg [7:0]   epc;
@@ -232,7 +236,8 @@ module kairos_lane #(
   wire [14:0] coder_c  = man2 ? (coder & 15'h5FFF) : coder;
 
   // ------------------------------------------------------------------ decode
-  wire [27:0] instr = exec_pending ? exec_instr : ir[27:0];
+  wire [28:0] instr = exec_pending ? exec_instr : ir[28:0];
+  wire        C2    = instr[28];          // JMP/WAIT: second condition table (1 = shfail)
   wire        F3    = instr[27];          // MOV: second destination table
   wire [2:0]  Fj    = instr[26:24];       // JMP: target bits 7:5
   wire [7:0]  E     = instr[23:16];
@@ -323,12 +328,18 @@ module kairos_lane #(
   wire [6:0]  osc_sum   = {1'b0, osc_w} + {1'b0, nbits};
   wire [5:0]  osc_sh    = (osc_sum > 7'd32) ? 6'd32 : osc_sum[5:0];
   wire        out_stuff = one && eS && (coder_c[7:4] >= run_len);
-  wire        out_bit   = out_stuff ? (stuff_mode & ~coder_c[2]) : out_data[0];
+  // Shadow adoption: a 1-bit OUT to the pins (without the `noadopt` flag, E[1]) whose pin is in
+  // ADOPT takes its data bit from the wire (pins = synchronised pad) instead of the OSR.
+  wire        adopt_now = (HAS_ADOPT != 0) && is_out && (dest == 3'd0) && one && !E[1] &&
+                          (out_base[4:3] == 2'b01) && adopt_m[{1'b1, out_base[2:0]}];   // V1: pins 8-15 only
+  wire        adopt_bit = pins[{2'b01, out_base[2:0]}];
+  wire        data_bit  = adopt_now ? adopt_bit : out_data[0];
+  wire        out_bit   = out_stuff ? (stuff_mode & ~coder_c[2]) : data_bit;
   wire        out_coded = one && (eC || eN || eS || eM);
   wire        man_first = out_bit ^ 1'b1 ^ man_pol;
   wire        nrzi_lvl  = coder_c[0] ^ ~out_bit;
   wire        out_line  = eM ? man_first : eN ? nrzi_lvl : out_bit;
-  wire [31:0] out_value = out_coded ? {30'd0, ~out_line, out_line} : out_data;
+  wire [31:0] out_value = out_coded ? {30'd0, ~out_line, out_line} : {out_data[31:1], data_bit};
   wire [4:0]  out_run_n = stuff_mode ? ((out_bit == coder_c[2]) ? {1'b0, coder_c[7:4]} + 5'd1 : 5'd1)
                                      : (out_bit ? {1'b0, coder_c[7:4]} + 5'd1 : 5'd0);
 
@@ -404,7 +415,9 @@ module kairos_lane #(
       default: cond_v = code[4] && (code[3] ? pins_in[{2'b00, code[2:0]}] : irq[code[2:0]]);
     endcase
   end
-  wire [2:0] clr_req  = {code == 5'd15 && f_edge, code == 5'd12 && f_stuff, code == 5'd11 && f_tmo};
+  // second condition table (word bit 28): code 1 = shfail (registered flag), others false
+  wire       cond_f   = C2 ? ((code == 5'd1) && shfail) : cond_v;
+  wire [2:0] clr_req  = {3{!C2}} & {code == 5'd15 && f_edge, code == 5'd12 && f_stuff, code == 5'd11 && f_tmo};
   wire [4:0] gpio_idx = (is_wait && arg[6:5] == 2'd0) ? arg[4:0] :
                         is_wait ? (jmp_pin + {3'd0, arg[1:0]}) : jmp_pin;
   wire       gpio_bit = pins[gpio_idx];
@@ -453,7 +466,7 @@ module kairos_lane #(
             default: t = (osc < pull_thresh);
           endcase
         end else begin
-          t = cond_v;
+          t = cond_f;
           clr_flags = clr_req;
         end
         jump_en = t ^ inv;
@@ -461,7 +474,7 @@ module kairos_lane #(
 
       3'd1: begin  // WAIT
         if (code != 5'd0) begin
-          stall = !(cond_v ^ inv);
+          stall = !(cond_f ^ inv);
           clr_flags = clr_req;
         end else begin
           case (arg[6:5])
@@ -687,6 +700,7 @@ module kairos_lane #(
   wire [7:0]  pc_n     = (hw && bus_off == 5'h05) ? bus_wdata[7:0] :
                          !issue ? pc : stall ? pc_stall : pc_go;
   assign pm_addr = pc_n;
+  assign pc_o    = pc;
 
   // ------------------------------------------------------------------ pin effects
   // priority inside the lane: slot < Manchester half < instruction < side-set
@@ -740,7 +754,7 @@ module kairos_lane #(
     case (bus_off)
       5'h01: bus_rdata = (rx_cnt == 4'd0) ? 32'd0 : rx_head;
       5'h05: bus_rdata = {16'd0, epc, pc};
-      5'h06: bus_rdata = exec_pending ? {4'd0, exec_instr} : ir;
+      5'h06: bus_rdata = exec_pending ? {3'd0, exec_instr} : ir;
       5'h09: bus_rdata = {2'd0, osc, 2'd0, isc, 4'd0, fetch_busy, 1'b0, f_manovf, slot_valid, edge_pol,
                           f_edge, f_late, exec_pending, f_bp, f_stuff, f_tmo, stalled};
       5'h0A: bus_rdata = x;
@@ -820,7 +834,7 @@ module kairos_lane #(
       coder <= 15'd0; run_cfg <= 3'd6; stuff_mode <= 1'b0; man_pol <= 1'b0; man_rx_en <= 1'b0;
       man_period <= 8'd0;
       pc <= 8'd0; x <= 32'd0; y <= 32'd0; isr <= 32'd0; osr <= 32'd0; isc <= 6'd0; osc <= 6'd32;
-      delay <= 5'd0; exec_pending <= 1'b0; exec_instr <= 28'd0; stalled <= 1'b0;
+      delay <= 5'd0; exec_pending <= 1'b0; exec_instr <= 29'd0; stalled <= 1'b0;
       irq_waiting <= 1'b0; tmo_active <= 1'b0; tmo_cnt <= 16'd0; epc <= 8'd0;
       f_tmo <= 1'b0; f_stuff <= 1'b0; f_bp <= 1'b0; f_late <= 1'b0; f_edge <= 1'b0; f_manovf <= 1'b0;
       edge_pol <= 1'b0; edge_prev <= 1'b0; edge_ts <= 32'd0; bp_skip <= 1'b0;
@@ -916,7 +930,7 @@ module kairos_lane #(
         end
         if (exec_new) begin
           exec_pending <= 1'b1;
-          exec_instr <= {12'd0, wr_val[15:0]};
+          exec_instr <= {13'd0, wr_val[15:0]};
         end else begin
           exec_pending <= 1'b0;
           delay <= dly;
@@ -978,7 +992,7 @@ module kairos_lane #(
             status_sel <= bus_wdata[6:5]; status_n <= bus_wdata[4:0];
           end
           5'h04: shiftctrl <= bus_wdata[31:16];
-          5'h06: begin exec_pending <= 1'b1; exec_instr <= bus_wdata[27:0]; end
+          5'h06: begin exec_pending <= 1'b1; exec_instr <= bus_wdata[28:0]; end
           5'h07: begin
             sscount <= bus_wdata[31:29]; in_base <= bus_wdata[19:15]; ss_base <= bus_wdata[14:10];
             set_base <= bus_wdata[9:5]; out_base <= bus_wdata[4:0];

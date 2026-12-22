@@ -90,10 +90,24 @@ module kairos_core #(
   reg [31:0] mcap;            // the word read for the host
   reg        mcap_v;
   reg        memerr;          // a host access was lost (sticky)
+  // shadow-execution monitor (SHMASK pins are withheld and compared with the wire)
+  reg [15:0] sh_mask;         // pins 0-15 in shadow: not driven, compared every clock half
+  reg [7:0]  sh_ctrl;         // [3:0] slack (half-cycles), [6:4] IRQ flag, [7] set it on a failure
+  reg [15:0] sh_adopt;        // lane 0: 1-bit OUT to these pins takes its data bit from the wire
+  reg        sh_fail;         // sticky: the first mismatch has been recorded
+  reg [4:0]  sh_run;          // consecutive mismatching half-cycle samples (saturates at 31)
+  reg [31:0] sh_time;         // record: TIME of the half-cycle flagged
+  reg [15:0] sh_pins;         // record: pins that differed
+  reg [1:0]  sh_who;          // record: last writer of the lowest differing pin (0 lane 0, 1 lane 1, 2 core, 3 cell)
+  reg [24:0] sh_pc;           // record: {core pc, lane 1 pc, lane 0 pc}
+  reg [31:0] sh_own;          // last writer of each pin 0-15, 2 bits per pin
+  reg [23:0] wp1, wp2;        // would-drive pads through the same synchroniser as the wire (rising edge)
+  reg [23:0] wn1;             // ... falling-edge sample
+  reg [23:0] wn2, wn3;
 
   wire [31:0] time_r = {time_q, 1'b0};
 
-  integer i;                  // loop index of combinational blocks
+  integer i, j;               // loop indexes of combinational blocks
   integer iq;                 // loop index of the clocked block
   genvar g;
 
@@ -110,13 +124,15 @@ module kairos_core #(
     end
   endfunction
 
-  wire [23:0] pad = pa ^ pb;
+  wire [23:0] pad = pa ^ pb;     // the would-drive pads; a pin in SHMASK is withheld from the pad
+  wire [7:0]  uo_real = pad[15:8] & ~sh_mask[15:8];
   assign uio_out = pad[7:0];
-  assign uo_out  = pad[15:8];
-  assign uio_oe  = pad[23:16];
+  assign uo_out  = uo_real;
+  assign uio_oe  = pad[23:16] & ~sh_mask[7:0];
 
   // ------------------------------------------------------------------ pad inputs, virtual pins, cells
-  wire [23:0] raw  = {ui_in, pad[15:8], uio_in} ^ cfg_iinv[23:0];
+  // a withheld uo pin k reads its partner input ui k (the wire it is compared with)
+  wire [23:0] raw  = {ui_in, uo_real | (ui_in & sh_mask[15:8]), uio_in} ^ cfg_iinv[23:0];
   reg  [7:0]  virt_c;
   always @(*) begin
     virt_c = pin_out[31:24];
@@ -139,9 +155,11 @@ module kairos_core #(
   always @(negedge clk or negedge rst_nn) begin
     if (!rst_nn) begin
       n1 <= 24'd0;
+      wn1 <= 24'd0;
       pb <= 24'd0;
     end else begin
       n1 <= raw;
+      wn1 <= {8'd0, pad[15:8], 8'd0};   // V1: uo bank only
       pb <= pad_state(pin_out[15:0], pin_oe, cfg_oinv, cfg_od) ^ pa;
     end
   end
@@ -152,6 +170,7 @@ module kairos_core #(
   wire       a_pm   = (bus_addr[11:8] == 4'd1) || (bus_addr[11:8] == 4'd2);    // 0x100-0x2FF
   wire       a_mem  = (bus_addr[11:9] == 3'b010);                              // 0x400-0x5FF
   wire       w_ctrl = bus_we && (bus_addr == 12'h001);
+  wire [7:0] sh_irq;         // IRQ flag set by the shadow monitor's first failure (declared early, set below)
 
   // ------------------------------------------------------------------ lanes
   wire [7:0]  l_pma  [0:NL-1];
@@ -170,6 +189,7 @@ module kairos_core #(
   wire [3:0]  l_txl  [0:NL-1];
   wire [3:0]  l_rxl  [0:NL-1];
   wire [NL-1:0] pm_we;
+  wire [7:0]  l_pc   [0:NL-1];
   wire [31:0] l_rxh  [0:NL-1];
   wire [1:0]  c_pop, c_push;
   wire [31:0] c_txd;
@@ -190,7 +210,8 @@ module kairos_core #(
           .HAS_EDGE(g == 0 ? L0_EDGE : L1_EDGE),
           .HAS_SLOT(g == 0 ? L0_SLOT : L1_SLOT),
           .HAS_MANRX(g == 0 ? L0_MANRX : L1_MANRX),
-          .HAS_MATCH(g == 0 ? L0_MATCH : L1_MATCH)
+          .HAS_MATCH(g == 0 ? L0_MATCH : L1_MATCH),
+          .HAS_ADOPT(g == 0 ? 1 : 0)
       ) u_lane (
           .clk(clk), .rst_n(rst_n),
           .en(ctrl_en[g]),
@@ -212,7 +233,8 @@ module kairos_core #(
           .tx_level(l_txl[g]), .rx_level(l_rxl[g]),
           .tx_full(l_txfull[g]), .rx_full(l_rxfull[g]),
           .c_push(c_push[g]), .c_wdata(c_txd), .c_pop(c_pop[g]),
-          .rx_head_o(l_rxh[g]), .rx_valid(l_rxv[g]), .tx_afull(l_txaf[g]), .tx_empty(l_txe[g])
+          .rx_head_o(l_rxh[g]), .rx_valid(l_rxv[g]), .tx_afull(l_txaf[g]), .tx_empty(l_txe[g]),
+          .shfail(sh_fail), .adopt_m(g == 0 ? sh_adopt : 16'd0), .pc_o(l_pc[g])
       );
     end
   endgenerate
@@ -265,6 +287,7 @@ module kairos_core #(
   reg [15:0] hv_n;           // pins whose last write this cycle lands half a cycle late
   reg [7:0]  oe_n, ho_n;
   reg [7:0]  iset_all, iclr_all;
+  reg [31:0] own_n;          // last writer of pins 0-15 after this cycle's writes
   always @(*) begin
     po_n = pin_out;
     hv_n = 16'd0;
@@ -272,7 +295,10 @@ module kairos_core #(
     ho_n = 8'd0;
     iset_all = c_iset;
     iclr_all = c_iclr;
+    own_n = sh_own;
     for (i = 0; i < NL; i = i + 1) begin
+      for (j = 8; j < 16; j = j + 1)
+        if (l_om[i][j]) own_n[2*j +: 2] = i[1:0];
       po_n = (po_n & ~l_om[i]) | (l_ov[i] & l_om[i]);
       hv_n = (hv_n & ~l_om[i][15:0]) | (l_oh[i][15:0] & l_om[i][15:0]);
       oe_n = (oe_n & ~l_em[i]) | (l_ev[i] & l_em[i]);
@@ -285,17 +311,52 @@ module kairos_core #(
     hv_n = hv_n & ~c_pm[15:0];
     oe_n = (oe_n & ~c_pm[23:16]) | (c_pv[23:16] & c_pm[23:16]);
     ho_n = ho_n & ~c_pm[23:16];
+    for (j = 8; j < 16; j = j + 1)
+      if (c_pm[j]) own_n[2*j +: 2] = 2'd2;
     // a logic cell that overrides a pad writes it every cycle, above everybody
     for (i = 0; i < NCELL; i = i + 1) begin
       if (cw_ovr[i] && !cw_pin[i][4]) begin
         po_n[cw_pin[i][3:0]] = cell_comb[i];
         hv_n[cw_pin[i][3:0]] = 1'b0;
+        if (cw_pin[i][3]) own_n[{cw_pin[i][3:0], 1'b0} +: 2] = 2'd3;
       end
     end
+    own_n = 32'd0;             // V2: owner tracking removed
   end
   // first-half pad values of the next cycle: a half-cycle write keeps the old value until the falling edge
   wire [15:0] val_h0 = (pin_out[15:0] & hv_n) | (po_n[15:0] & ~hv_n);
   wire [7:0]  oe_h0  = (pin_oe & ho_n) | (oe_n & ~ho_n);
+
+  // ------------------------------------------------------------------ shadow monitor: compare
+  // The would-drive pads go through flops that match the wire's synchronisers (rising: wp1 ->
+  // wp2 like p1 -> p2; falling: wn1 -> wn2 -> wn3 like n1 -> n2 -> n3), so the wire sample and
+  // the value the engines meant to drive at the same instant are compared: a perfect wire gives
+  // no difference, whatever the clock. uio pin k (driven, enable 1) is compared with uio_in k;
+  // uo pin k with ui_in k.
+  function [15:0] sh_diff;
+    input [23:0] w;           // would-drive {oe, uo, uio_out}
+    input [15:0] s;           // synchronised raw sample {ui, uio}
+    input [15:0] iv;          // input inversion of those pins
+    input [15:0] m;
+    begin
+      sh_diff = {m[15:8] & (w[15:8] ^ s[15:8] ^ iv[15:8]), 8'd0};   // V1: uo bank (pins 8-15) only
+    end
+  endfunction
+  wire [15:0] sh_mm_a = sh_diff(wn3, {n3[23:16], n3[7:0]}, {cfg_iinv[23:16], cfg_iinv[7:0]}, sh_mask);    // earlier half (falling-edge sample)
+  wire [15:0] sh_mm_b = sh_diff(wp2, {p2[23:16], p2[7:0]}, {cfg_iinv[23:16], cfg_iinv[7:0]}, sh_mask);    // later half (rising-edge sample)
+  wire [4:0]  sh_run_a = (sh_mm_a == 16'd0) ? 5'd0 : (sh_run == 5'd31) ? 5'd31 : sh_run + 5'd1;
+  wire [4:0]  sh_run_b = (sh_mm_b == 16'd0) ? 5'd0 : (sh_run_a == 5'd31) ? 5'd31 : sh_run_a + 5'd1;
+  wire        sh_fa = (sh_mm_a != 16'd0) && (sh_run_a > {1'b0, sh_ctrl[3:0]});
+  wire        sh_fb = (sh_mm_b != 16'd0) && (sh_run_b > {1'b0, sh_ctrl[3:0]});
+  wire        sh_new = !sh_fail && (sh_fa || sh_fb);
+  wire [15:0] sh_mm = sh_fa ? sh_mm_a : sh_mm_b;
+  reg  [3:0]  sh_low;        // lowest differing pin
+  always @(*) begin
+    sh_low = 4'd8;
+    for (j = 15; j >= 8; j = j - 1)
+      if (sh_mm[j]) sh_low = j[3:0];
+  end
+  wire        w_shclr = bus_we && (bus_addr == 12'h017) && bus_wdata[0];
 
   // ------------------------------------------------------------------ read mux
   reg [31:0] fstat, flevel, fdbg_rd;
@@ -337,11 +398,19 @@ module kairos_core #(
         12'h00B: bus_rdata = {24'd0, pin_oe};
         12'h00C: bus_rdata = 32'h0004_0000;
         12'h00D: bus_rdata = {7'd0, c_pc, 9'd0, mcap_v, mp_w | mp_r, memerr, c_late, c_illegal, c_halted, c_run};
+        12'h014: bus_rdata = {16'd0, sh_mask};
+        12'h015: bus_rdata = {24'd0, sh_ctrl};
+        12'h016: bus_rdata = {16'd0, sh_adopt};
+        12'h017: bus_rdata = {14'd0, sh_who, 3'd0, sh_run, 7'd0, sh_fail};
+        12'h018: bus_rdata = sh_time;
+        12'h019: bus_rdata = {16'd0, sh_pins};
+        12'h01A: bus_rdata = {7'd0, sh_pc};
         default: bus_rdata = 32'd0;
       endcase
     end
   end
 
+  assign sh_irq = (sh_new && sh_ctrl[7]) ? (8'd1 << sh_ctrl[6:4]) : 8'd0;
   assign irq_line  = |(irq & inte);
   assign irq_flags = irq;
 
@@ -365,6 +434,9 @@ module kairos_core #(
       fetch_busy <= 2'b11;
       mp_w <= 1'b0; mp_r <= 1'b0; mp_addr <= 9'd0; mp_take <= 1'b0; mcap <= 32'd0; mcap_v <= 1'b0;
       memerr <= 1'b0;
+      sh_mask <= 16'd0; sh_ctrl <= 8'd0; sh_adopt <= 16'd0; sh_fail <= 1'b0; sh_run <= 5'd0;
+      sh_time <= 32'd0; sh_pins <= 16'd0; sh_who <= 2'd0; sh_pc <= 25'd0; sh_own <= 32'd0;
+      wp1 <= 24'd0; wp2 <= 24'd0; wn2 <= 24'd0; wn3 <= 24'd0;
     end else begin
       // pins
       p1 <= raw;
@@ -382,7 +454,25 @@ module kairos_core #(
       ctrl_en <= ctrl_en & {1'b1, ~l_halt};
       time_q <= time_q + 31'd1;
       fdebug <= fdebug | fd_set;
-      irq <= (irq & ~iclr_all) | iset_all;
+      irq <= (irq & ~iclr_all) | iset_all | sh_irq;
+
+      // shadow monitor
+      wp1 <= {8'd0, pad[15:8], 8'd0};
+      wp2 <= wp1;
+      wn2 <= wn1;
+      wn3 <= wn2;
+      sh_own <= own_n;
+      sh_run <= sh_run_b;
+      if (sh_new) begin
+        sh_fail <= 1'b1;
+        sh_time <= {16'd0, time_r[15:0] - (sh_fa ? 16'd4 : 16'd3)};   // V2: TIME low 16 bits
+        sh_pins <= sh_mm;
+        sh_who  <= 2'd0;                          // V2: no owner tracking
+        sh_pc   <= {17'd0, l_pc[0]};                  // V2: lane 0 PC only
+      end
+      if (w_shclr) begin
+        sh_fail <= 1'b0; sh_run <= 5'd0; sh_time <= 32'd0; sh_pins <= 16'd0; sh_who <= 2'd0; sh_pc <= 25'd0;
+      end
 
       // host access to the core memory: one request waits for a clock the core leaves free
       mp_take <= g_r;
@@ -413,11 +503,14 @@ module kairos_core #(
             step_req <= bus_wdata[13:12];
           end
           12'h003: fdebug <= (fdebug & ~fd_clr) | fd_set;
-          12'h005: irq <= (irq & ~iclr_all & ~bus_wdata[7:0]) | iset_all;
-          12'h006: irq <= (irq & ~iclr_all) | iset_all | bus_wdata[7:0];
+          12'h005: irq <= (irq & ~iclr_all & ~bus_wdata[7:0]) | iset_all | sh_irq;
+          12'h006: irq <= (irq & ~iclr_all) | iset_all | sh_irq | bus_wdata[7:0];
           12'h007: inte <= bus_wdata[7:0];
           12'h008: time_q <= bus_wdata[31:1];
           12'h00D: if (bus_wdata[4]) memerr <= 1'b0;
+          12'h014: sh_mask <= {bus_wdata[15:8], 8'd0};     // V1: pins 8-15 only
+          12'h015: sh_ctrl <= bus_wdata[7:0];
+          12'h016: sh_adopt <= {bus_wdata[15:8], 8'd0};
           default: ;
         endcase
         if (bus_addr[11:2] == 10'h004) begin        // PINCFG0-3: 4 bits per pin {-, od, iinv, oinv}
@@ -483,6 +576,62 @@ module kairos_core #(
     assert(!((g_w || g_r) && c_req));
     assert(!(mp_w && mp_r));
   end
+
+  // ---- Shadow monitor (any program, any wire, any host writes) ----
+  // Registers sampled at each rising edge; f_sh_ok = no reset since the last rising edge.
+  reg        f_sh_ok;
+  reg        f_fail_q, f_clr_q, f_new_q;
+  reg [74:0] f_rec_q;
+  reg [15:0] f_mask_q;
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) f_sh_ok <= 1'b0;
+    else begin
+      f_sh_ok  <= 1'b1;
+      f_fail_q <= sh_fail;
+      f_clr_q  <= w_shclr;
+      f_new_q  <= (sh_fa || sh_fb) && !w_shclr;
+      f_rec_q  <= {sh_time, sh_pins, sh_who, sh_pc};
+      f_mask_q <= sh_mask;
+    end
+  end
+  always @(*) if (f_sh_ok && rst_n) begin
+    // 5. The first-mismatch record is latched: once SHFAIL is set, it and the record
+    //    (SHTIME, SHPINS, who, SHPC) stay exactly as they are until the host clears them.
+    if (f_fail_q && !f_clr_q) assert(sh_fail && {sh_time, sh_pins, sh_who, sh_pc} == f_rec_q);
+    // 6. SHFAIL never rises without a compared difference, and the pins it records did
+    //    differ and were in shadow.
+    if (!f_fail_q && sh_fail) assert(f_new_q && sh_pins != 16'd0 && (sh_pins & ~f_mask_q) == 16'd0);
+  end
+
+`ifdef FORMAL_SHADOW_ENV
+  // 7. No false positive (formal/shadow.sby): if the wire always carries exactly what the
+  //    engines mean to drive (every uio pin they enable, and ui k = uo k), SHFAIL never
+  //    rises, for any program, mask, slack, clock pattern and reset timing. Environment:
+  //    no host write to the input-inversion configuration (PINCFG), so it stays 0.
+  always @(*) begin
+    assume(ui_in == pad[15:8]);
+    assume(((uio_in ^ pad[7:0]) & pad[23:16]) == 8'd0);
+    assume(!(bus_we && bus_addr[11:2] == 10'h004));
+    assume(cfg_iinv == 32'd0);
+  end
+  function [15:0] f_d;          // differences on every pin, mask ignored
+    input [23:0] w;
+    input [23:0] smp;
+    begin
+      f_d = {w[15:8] ^ smp[23:16], w[23:16] & (w[7:0] ^ smp[7:0])};
+    end
+  endfunction
+  always @(*) begin
+    // helper invariants: each would-drive flop agrees with the wire flop beside it
+    assert(f_d(wp1, p1) == 16'd0);
+    assert(f_d(wp2, p2) == 16'd0);
+    assert(f_d(wn1, n1) == 16'd0);
+    assert(f_d(wn2, n2) == 16'd0);
+    assert(f_d(wn3, n3) == 16'd0);
+    assert(sh_run == 5'd0);
+    assert(!sh_fail);
+  end
+`endif
 `endif
 
 endmodule

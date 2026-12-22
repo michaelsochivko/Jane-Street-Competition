@@ -1,0 +1,27 @@
+# No false positive of the shadow monitor (property 7 at the end of src/kairos_core.v): with
+# the wire equal to what the engines mean to drive, SHFAIL never rises. Same model as core.sby
+# (both lanes, cells, pin logic, every input free, both clock edges; memories and the RV32E
+# core cut out), plus the environment assumptions of property 7. All core.sby properties are
+# checked here too, under that narrower environment.
+[options]
+mode prove
+depth 8
+multiclock on
+
+[engines]
+smtbmc yices
+
+[script]
+read_verilog -sv -formal kairos_lane.v
+read_verilog -sv -formal -DFORMAL_CORE -DFORMAL_SHADOW_ENV kairos_core.v
+read_verilog -sv -lib kairos_mem.v
+read_verilog -sv -lib rv_core.v
+prep -top kairos_core
+cutpoint -blackbox
+clk2fflogic
+
+[files]
+../src/kairos_lane.v
+../src/kairos_core.v
+../src/kairos_mem.v
+../src/rv_core.v
