@@ -14,7 +14,7 @@ PORTS = {
     19: ["SET", "FLAGS"],          # r: FIFO/IRQ/LATE flags w: output word |= v
     20: ["CLR", "RX0"],            # r: pop lane 0 RX FIFO (blocks)   w: output word &= ~v
     21: ["TGL", "RX1"],            # r: pop lane 1 RX FIFO (blocks)   w: output word ^= v
-    22: ["TX0"],                   # r: 0                   w: push to lane 0 TX FIFO (blocks)
+    22: ["TX0", "RX2"],            # r: P5: pop lane 2 RX FIFO (blocks); P4: 0   w: push to lane 0 TX FIFO (blocks)
     23: ["TX1"],                   # r: 0                   w: push to lane 1 TX FIFO (blocks)
     24: ["BIT", "INA", "OUTBIT"],  # r: selected input A    w: selected output pin = v[0]
     25: ["ODB", "INB", "ODBIT"],   # r: selected input B    w: selected uio pin: v[0]=1 release, 0 drive
@@ -41,13 +41,13 @@ RV32I_ONLY = {"a6", "a7", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10",
 
 
 # Names the disassembler prints: a port means different things when read and when written.
-READ_NAMES = {16: "DL", 17: "TIME", 18: "PIN", 19: "FLAGS", 20: "RX0", 21: "RX1", 24: "INA", 25: "INB",
+READ_NAMES = {16: "DL", 17: "TIME", 18: "PIN", 19: "FLAGS", 20: "RX0", 21: "RX1", 22: "RX2", 24: "INA", 25: "INB",
               26: "CHG", 27: "EVT"}
 WRITE_NAMES = {16: "DL", 17: "DLSET", 18: "OUT", 19: "SET", 20: "CLR", 21: "TGL", 22: "TX0", 23: "TX1",
                24: "BIT", 25: "ODB", 26: "WAITCHG", 27: "WAITCHGT", 28: "PINSEL", 29: "EVMASK", 30: "FMASK",
                31: "CTL"}
 # names that only make sense in one direction (the assembler refuses the other one)
-READ_ONLY = {"flags", "rx0", "rx1", "pin", "time", "ina", "inb", "chg", "evt"}
+READ_ONLY = {"flags", "rx0", "rx1", "rx2", "pin", "time", "ina", "inb", "chg", "evt"}
 WRITE_ONLY = {"set", "clr", "tgl", "tx0", "tx1", "out", "dlset", "bit", "odb", "waitchg", "waitchgt", "wait",
               "pinsel", "evmask", "fmask", "ctl", "outbit", "odbit"}
 
@@ -61,6 +61,30 @@ def reg_name(i, write=False):
 # ---- encodings -----------------------------------------------------------------------------
 OP_LUI, OP_AUIPC, OP_JAL, OP_JALR = 0x37, 0x17, 0x6F, 0x67
 OP_BRANCH, OP_LOAD, OP_STORE, OP_IMM, OP_OP, OP_FENCE, OP_SYSTEM = 0x63, 0x03, 0x23, 0x13, 0x33, 0x0F, 0x73
+# P5: the core reaches into the lanes
+OP_CUSTOM0, OP_CUSTOM1 = 0x0B, 0x2B
+#   pget rd, lane, sel   custom-0, funct3 0, I-type: imm[9:8] = lane, imm[4:0] = sel
+#   pput rs1, lane, sel  custom-0, funct3 1, I-type: rd = 0
+#   pio  lane, rs1       custom-1, funct3 0: word[8:7] = lane, the instruction word is in rs1
+#   pio  lane, K16       custom-1, funct3 1: word[8:7] = lane, word[31:16] = a 16-bit PIO instruction
+PSEL = {"x": 0, "y": 1, "isr": 2, "osr": 3, "cnt": 4, "pc": 5, "lr": 6, "run": 7, "fifo": 8, "status": 9}
+PSEL_N = {v: k for k, v in PSEL.items()}
+
+
+def enc_pget(rd, lane, sel):
+    return enc_i(OP_CUSTOM0, 0, rd, 0, (lane & 3) << 8 | (sel & 31))
+
+
+def enc_pput(rs1, lane, sel):
+    return enc_i(OP_CUSTOM0, 1, 0, rs1, (lane & 3) << 8 | (sel & 31))
+
+
+def enc_pio_reg(lane, rs1):
+    return (rs1 << 15) | (0 << 12) | ((lane & 3) << 7) | OP_CUSTOM1
+
+
+def enc_pio_imm(lane, word16):
+    return ((word16 & 0xFFFF) << 16) | (1 << 12) | ((lane & 3) << 7) | OP_CUSTOM1
 
 R_OPS = {  # name: (funct3, funct7)
     "add": (0, 0x00), "sub": (0, 0x20), "sll": (1, 0x00), "slt": (2, 0x00), "sltu": (3, 0x00),
@@ -120,7 +144,7 @@ def sext(v, bits):
 class Decoded:
     """Fields of one instruction word. kind is one of: lui auipc jal jalr branch load store
     opimm op fence ecall ebreak illegal."""
-    __slots__ = ("word", "kind", "name", "rd", "rs1", "rs2", "f3", "imm", "use1", "use2", "wr")
+    __slots__ = ("word", "kind", "name", "rd", "rs1", "rs2", "f3", "imm", "use1", "use2", "wr", "lane", "sel")
 
     def __repr__(self):
         return f"<{self.name} rd={self.rd} rs1={self.rs1} rs2={self.rs2} imm={self.imm}>"
@@ -133,7 +157,8 @@ _F3_S = {v: k for k, v in STORES.items()}
 _F3_B = {v: k for k, v in BRANCHES.items()}
 
 
-def decode(w):
+def decode(w, p5=True):
+    """p5 = False: the P4 core (custom-0 and custom-1 are illegal instructions)."""
     w &= MASK32
     d = Decoded()
     d.word = w
@@ -142,8 +167,19 @@ def decode(w):
     f7 = w >> 25
     d.imm = 0
     d.use1 = d.use2 = d.wr = False
+    d.lane = d.sel = 0
     d.kind, d.name = "illegal", "illegal"
-    if opc == OP_LUI:
+    if p5 and opc == OP_CUSTOM0 and d.f3 in (0, 1) and not w >> 30 and (w >> 20 & 0xE0) == 0:
+        d.lane, d.sel = w >> 28 & 3, w >> 20 & 31
+        if d.f3 == 0 and d.rs1 == 0:
+            d.kind = d.name = "pget"; d.wr = True
+        elif d.f3 == 1 and d.rd == 0:
+            d.kind = d.name = "pput"; d.use1 = True
+    elif p5 and opc == OP_CUSTOM1 and d.f3 == 0 and not w >> 20 and not d.rd & 0x1C:
+        d.kind = d.name = "pio"; d.lane = d.rd & 3; d.use1 = True; d.rd = 0
+    elif p5 and opc == OP_CUSTOM1 and d.f3 == 1 and not d.rd & 0x1C and not w >> 15 & 1:
+        d.kind = d.name = "pio"; d.lane = d.rd & 3; d.imm = w >> 16; d.rd = 0; d.rs1 = 0
+    elif opc == OP_LUI:
         d.kind = d.name = "lui"; d.imm = w & 0xFFFFF000; d.wr = True
     elif opc == OP_AUIPC:
         d.kind = d.name = "auipc"; d.imm = w & 0xFFFFF000; d.wr = True
@@ -190,6 +226,12 @@ def disasm(w, pc=None):
     k = d.kind
     if k == "illegal":
         return f".word 0x{w & MASK32:08x}"
+    if k == "pget":
+        return f"pget {rd}, {d.lane}, {PSEL_N.get(d.sel, d.sel)}"
+    if k == "pput":
+        return f"pput {r(d.rs1)}, {d.lane}, {PSEL_N.get(d.sel, d.sel)}"
+    if k == "pio":
+        return f"pio {d.lane}, {r(d.rs1)}" if d.use1 else f"pio {d.lane}, 0x{d.imm:04x}"
     if k in ("lui", "auipc"):
         return f"{k} {rd}, 0x{d.imm >> 12:x}"
     if k == "jal":

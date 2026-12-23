@@ -1,3 +1,5 @@
+// Kairos P5, chip A (layout feasibility trial). Host bridge, unchanged from P4.
+// Made by lean_lane_rtl/scripts/mk_chip.py from entry_p4/src; edit those, not this file.
 /*
  * host_spi.v - SPI target that bridges the host (the demo board's RP2350)
  * to the chip's 32-bit register bus.

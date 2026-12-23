@@ -633,6 +633,35 @@ def _encode(mn, ops, addr, symbols):
             raise AsmError(f"li into port {isa.reg_name(rd, True)} with a constant that needs two instructions "
                            f"(the second would read the port back): load it into a register first, then mv")
         return [enc_u(isa.OP_LUI, rd, hi), enc_i(isa.OP_IMM, 0, rd, rd, lo)]
+    if mn in ("pget", "pput"):
+        # pget rd, lane, sel / pput rs, lane, sel   (sel: x y isr osr cnt pc lr run fifo status, or a number)
+        _need(ops, 3, mn)
+        lane = ev(ops[1])
+        sel = isa.PSEL[ops[2].strip().lower()] if ops[2].strip().lower() in isa.PSEL else ev(ops[2])
+        if not 0 <= lane <= 2 or not 0 <= sel <= 31:
+            raise AsmError(f"{mn}: lane must be 0..2 and the selector 0..31")
+        if mn == "pput" and sel == isa.PSEL["status"]:
+            raise AsmError("pput: status cannot be written")
+        return [isa.enc_pget(_rd(ops[0]), lane, sel) if mn == "pget" else isa.enc_pput(_rs(ops[0]), lane, sel)]
+    if mn == "pio":
+        # pio lane, rs   (the 32-bit lane instruction is in a register)
+        # pio lane, K    (a 16-bit PIO instruction as a constant)
+        # pio lane, "set pins, 1"   (lane assembly text, no side-set; must give a 16-bit word)
+        _need(ops, 2, mn)
+        lane = ev(ops[0])
+        if not 0 <= lane <= 2:
+            raise AsmError("pio: lane must be 0..2")
+        t = ops[1].strip()
+        if _is_reg(t):
+            return [isa.enc_pio_reg(lane, _rs(t))]
+        if t[:1] in "\"'" and t[-1:] == t[:1]:
+            from ..asm import assemble as _lane_asm
+            w = _lane_asm(".program p\n" + t[1:-1] + "\n")["p"].words[0]
+        else:
+            w = ev(t)
+        if not 0 <= w <= 0xFFFF:
+            raise AsmError(f"pio: {t} is not a 16-bit instruction word; put the 32-bit word in a register")
+        return [isa.enc_pio_imm(lane, w)]
     if mn in ("halt", "ebreak"):
         return [0x00100073]
     if mn == "ecall":

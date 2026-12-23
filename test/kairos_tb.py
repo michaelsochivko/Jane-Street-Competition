@@ -1,4 +1,4 @@
-"""Full-chip test helpers: clock/reset, and a host that reaches the chip over
+"""Chip A test helpers (copied from entry_p4/test/kairos_tb.py): clock/reset, and a host that reaches the chip over
 its SPI pins (CS_N = ui_in[0], SCK = ui_in[1], MOSI = ui_in[2], MISO = uo_out[3])
 exactly as the RP2350 on the demo board does."""
 import os
@@ -9,6 +9,9 @@ from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, Lock, RisingEdge
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# The host driver, assembler and model: the P5 model package in ../sw/kairos,
+# configured as chip A1 (two lanes, KAIROS_CONFIG=p5two).
+os.environ.setdefault("KAIROS_CONFIG", "p5two")
 sys.path.insert(0, os.path.join(HERE, "..", "sw"))
 sys.path.insert(0, HERE)
 
@@ -20,7 +23,7 @@ from bfm import Board                  # noqa: E402
 
 CLK_PS = 16666                         # 60 MHz
 CLK_HZ = 1e12 / CLK_PS
-PROGRAMS = os.path.join(HERE, "..", "sw", "programs")
+PROGRAMS = os.path.join(HERE, "programs")      # unmodified copies from p5_model/sw/programs (pico/, p5.pio, rv/)
 GATES = os.environ.get("GATES", "no") == "yes"
 
 PIN_CS, PIN_SCK, PIN_MOSI, PIN_MISO = 16, 17, 18, 11
@@ -93,8 +96,12 @@ class SpiHost:
         i = 0
         while i < len(ops):
             a0, _ = ops[i]
+            if a0 is None:                      # chip A1: a recorded wait (Kairos.wait)
+                await ClockCycles(self.dut.clk, max(1, ops[i][1]))
+                i += 1
+                continue
             j = i + 1
-            while j < len(ops) and ops[j][0] == a0 + (j - i) and j - i < 32:
+            while j < len(ops) and ops[j][0] is not None and ops[j][0] == a0 + (j - i) and j - i < 32:
                 j += 1
             await self.write_burst(a0, [v for _, v in ops[i:j]])
             i = j
@@ -105,8 +112,9 @@ class SpiHost:
         k = Kairos(rec)
         k.ctrl_shadow = getattr(self, "ctrl_shadow", 0)
         k.used = getattr(self, "used", k.used)
+        k.p5_shadow = getattr(self, "p5_shadow", k.p5_shadow)
         result = fn(k)
-        self.ctrl_shadow, self.used = k.ctrl_shadow, k.used
+        self.ctrl_shadow, self.used, self.p5_shadow = k.ctrl_shadow, k.used, k.p5_shadow
         await self.apply(rec.ops)
         return result
 
@@ -140,6 +148,22 @@ class SpiHost:
                 i += free
             else:
                 await ClockCycles(self.dut.clk, 64)
+
+    async def quiesce(self, settle=64):
+        """Chip A1 quiescent drain, step 1-2: one CTRL write of 0 (every lane and the core disabled; restart,
+        divider restart and step bits 0; nothing else written), then `settle` clocks."""
+        self.ctrl_shadow = 0
+        await self.write(K.R_CTRL, 0)
+        await ClockCycles(self.dut.clk, settle)
+
+    async def drain_lane_mem(self, lane, addrs):
+        """Chip A1 quiescent drain, step 3 (after quiesce()): per word, INSTR = `ld x, [A]` on the stopped lane,
+        then read X. Changes X (and the lane's stall/delay/empty-tick state), nothing else; see REPORT8_A1.md."""
+        out = []
+        for a in addrs:
+            await self.write(K.R_LANE + K.LANE_STRIDE * lane + K.L_INSTR, 0x80000000 | (a & 0xFF) << 16)
+            out.append(await self.read(K.R_LANE + K.LANE_STRIDE * lane + K.L_X))
+        return out
 
     async def lane_read(self, lane, off):
         return await self.read(K.R_LANE + K.LANE_STRIDE * lane + off)

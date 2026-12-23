@@ -7,10 +7,12 @@ Transports exist for the Python model (ModelTransport, below), for the
 cocotb testbench (test/kairos_tb.py) and for the RP2350 on the Tiny Tapeout
 demo board (sw/micropython/kairos_mp.py, same API).
 """
+import os
+
 from . import model as K
 from .asm import Program, relocate
 
-LANES = K.NLANES
+LANES = K.NLANES            # of the default configuration; a driver uses its own cfg.nlane
 
 
 def pin_mask(base, count):
@@ -19,10 +21,22 @@ def pin_mask(base, count):
 
 
 class Kairos:
-    def __init__(self, transport):
+    def __init__(self, transport, cfg=None):
         self.t = transport
-        self.used = [[None] * K.PMEM_WORDS for _ in range(LANES)]   # lane -> program name per word
+        chip = getattr(transport, "chip", None) or getattr(getattr(transport, "sim", None), "chip", None)
+        self.cfg = cfg or (chip.cfg if chip is not None else K.default_config())
+        self.nlane = self.cfg.nlane
+        self.lmask = (1 << self.nlane) - 1
+        self.CORE = self.nlane                   # engine number of the core (CTRL bit nlane)
+        self.used = [[None] * K.PMEM_WORDS for _ in range(self.nlane)]   # lane -> program name per word
         self.ctrl_shadow = 0                     # CTRL.EN as last written by this driver
+        self.owner = {u: 0 for u in K.HELPERS}   # helper bank: owner lane of each unit, as last written
+        # KAIROS_LEGACY_ENGINES=1: start()/stop() take P4's engine numbers (2 = the core) on a chip
+        # with three lanes, so that P4 host scripts run unchanged; lane 2 is then engine 3.
+        self.legacy = self.nlane > 2 and os.environ.get("KAIROS_LEGACY_ENGINES", "0") == "1"
+        if self.legacy:
+            self.CORE = 2                        # P4's number for the core (mapped to CTRL bit 3 in _emask)
+        self.p5_shadow = {}                      # (lane, register) -> XCTRL2 / EVVEC as last written by configure
 
     # ---- raw access ----------------------------------------------------------------
     def write(self, addr, value):
@@ -52,16 +66,22 @@ class Kairos:
     def start(self, lanes):
         """Enable engines together: 0 and 1 are the lanes (their state and clock
         dividers are restarted), 2 (or CORE) is the RV32E core (it starts at address 0)."""
-        mask = _mask(lanes)
+        mask = self._emask(lanes)
         self.ctrl_shadow |= mask
-        self.write(K.R_CTRL, self.ctrl_shadow | (mask & 3) << 4 | (mask & 3) << 8)
+        self.write(K.R_CTRL, self.ctrl_shadow | (mask & self.lmask) << 4 | (mask & self.lmask) << 8)
+
+    def _emask(self, lanes):
+        if self.legacy:
+            lanes = [lanes] if isinstance(lanes, int) else lanes
+            lanes = [{2: 3, 3: 2}.get(e, e) for e in lanes]
+        return _mask(lanes)
 
     def stop(self, lanes):
-        self.ctrl_shadow &= ~_mask(lanes) & 0xF
+        self.ctrl_shadow &= ~self._emask(lanes) & 0xF
         self.write(K.R_CTRL, self.ctrl_shadow)
 
     # ---- the core -----------------------------------------------------------------------
-    CORE = 2
+    # self.CORE (set in __init__) is the core's engine number: 2 with two lanes, 3 with three.
 
     def core_load(self, words, base=0):
         """Stop the core and write `words` (a list, or a kairos.rv.asm Program) into its
@@ -155,10 +175,12 @@ class Kairos:
         cond = {3: "match", 4: "crc", 10: "slot", 14: "manrx", 15: "edge"}
         src = {0: "crc", 2: "edge", 3: "crc", 4: "match", 5: "match", 6: "slot"}
         dst = {1: "crc", 2: "crc", 3: "match", 4: "match", 6: "slot"}
-        for w in prog.words:
+        for i, w in enumerate(prog.words):
+            if w >> 31 or i in getattr(prog, "data", ()):
+                continue                     # P5 extended class and data words use no helper unit
             op, E, arg, f3 = w >> 13 & 7, w >> 16 & 0xFF, w & 0xFF, w >> 27 & 1
             one, d = (arg & 0x1F) == 1, arg >> 5 & 7
-            if op in (0, 1) and (E & 0x1F) in cond:
+            if op in (0, 1) and (E & 0x1F) in cond and not w >> 28 & 1:     # (bit 28: the second table)
                 need.add(cond[E & 0x1F])
             if op in (2, 3) and one and E >> 5 & 1:
                 need.add("crc")
@@ -175,15 +197,40 @@ class Kairos:
                 need.add("slot")
         return need
 
-    def load(self, prog: Program, lane, offset=None, configure=True, start_pc=True, force=False):
+    def own(self, units, lane):
+        """P5: give helper units (names from K.HELPERS, one or a list) to a lane. The unit moves
+        with its state; configure the lane (load) after this."""
+        if isinstance(units, str):
+            units = [units]
+        if not units:
+            return
+        if not self.cfg.p5:
+            raise ValueError("this configuration has no helper-owner register: lane 0 owns every unit")
+        for u in units:
+            self.owner[u] = lane
+        self.write(K.R_HOWN, sum(self.owner[u] << (2 * i) for i, u in enumerate(K.HELPERS)))
+
+    def imem_write(self, lane, addr, words):
+        """Write words into a lane's memory from word address addr (data for ld/st, or instructions)."""
+        for i, w in enumerate(words):
+            self.write(K.R_IMEM + K.PMEM_WORDS * lane + ((addr + i) % K.PMEM_WORDS), w)
+
+    def imem_read(self, lane, addr, n=1):
+        """P5: read n words of a lane's memory."""
+        return [self.read(K.R_IMEM + K.PMEM_WORDS * lane + ((addr + i) % K.PMEM_WORDS)) for i in range(n)]
+
+    def load(self, prog: Program, lane, offset=None, configure=True, start_pc=True, force=False, claim=False):
         """Write a program into the lane's own program store (256 words) and
         configure the lane. Returns the offset the program was placed at.
         A program that uses a unit the lane does not have (lane 1 has no CRC, edge unit,
         timed-write slot, Manchester decoder or MASK/MATCH) is refused unless force=True."""
-        missing = sorted(u for u in self.needs(prog) if not K.LANE_CFG[lane].get(u))
+        if claim:
+            self.own(sorted(self.needs(prog)), lane)
+        missing = sorted(u for u in self.needs(prog) if self.owner[u] != lane)
         if missing and not force:
             raise ValueError(f"program {prog.name} uses {', '.join(missing)}: lane {lane} does not have "
-                             f"{'it' if len(missing) == 1 else 'them'} (use lane 0, or load(..., force=True))")
+                             f"{'it' if len(missing) == 1 else 'them'} (use lane 0, or load(..., force=True)"
+                             f"{', or load(..., claim=True)' if self.cfg.p5 else ''})")
         if offset is None:
             offset = self.free_offset(lane, prog)
         for i, w in enumerate(prog.words):
@@ -245,9 +292,94 @@ class Kairos:
         for key, off in (("check", K.L_CHECK), ("mask", K.L_MASK), ("match", K.L_MATCH), ("tmo", K.L_TMO)):
             if key in c:
                 writes.append((off, c[key]))
+        if self.cfg.p5:
+            rs, e0, e1 = c.get("resync"), c.get("ev0"), c.get("ev1")
+            x2 = ((rs[0] & 31) | rs[1] << 5 | rs[2] << 7) if rs else 0
+            x2 |= ((e0[0] & 31) << 9 | e0[1] << 14) if e0 else 0
+            x2 |= ((e1[0] & 31) << 16 | e1[1] << 21) if e1 else 0
+            x2 |= c.get("out_sticky", 0) << 23
+            if "out_en_sel" in c:
+                x2 |= 1 << 24 | (c["out_en_sel"] & 31) << 25
+            ev = 0
+            if "evvec_label" in c:
+                ev = ((offset + prog.labels[c["evvec_label"]]) & 255) | (c.get("evvec_en", 3) & 3) << 8
+            # written only when they change (reset value 0), so that a program without the P5
+            # mechanisms is set up with exactly the register writes P4 uses
+            for off, val in ((K.L_XCTRL2, x2), (K.L_EVVEC, ev)):
+                if self.p5_shadow.get((lane, off), 0) != val:
+                    self.p5_shadow[(lane, off)] = val
+                    writes.append((off, val))
         for off, val in writes:
             self.lw(lane, off, val)
-        self.lw(lane, K.L_STATUS, 0x26E)     # clear flags left over from the old configuration
+        # clear flags left over from the old configuration (P5: also the two event latches)
+        self.lw(lane, K.L_STATUS, 0xC26E if self.cfg.p5 else 0x26E)
+
+    def link_register(self, lane):
+        """P5: the lane's link register LR (ADDR bits 23:16)."""
+        return self.lr(lane, K.L_ADDR) >> 16 & 0xFF
+
+    def set_xctrl2(self, lane, value):
+        """Raw write of a lane's XCTRL2 (keeps the driver's copy right)."""
+        self.p5_shadow[(lane, K.L_XCTRL2)] = value
+        self.lw(lane, K.L_XCTRL2, value)
+
+    # ---- chip A1, U5: config-safe re-pointing of an edge watcher (REPORT5 F2, REPORT8_A1 item 2) ----
+    # The RTL keeps ONE previous sample per watcher (rs_prev, ev_prev[1:0]), taken from whatever pin
+    # that watcher selected in the clock before. A host write of XCTRL2 in clock N opens the pin-field
+    # latches in clock N+1, so in clock N+1 alone the watcher compares the NEW pin's level with the OLD
+    # pin's previous level: a false edge or a missed edge, if its edge enables are on. From clock N+2 on
+    # the comparison is between two samples of the new pin. Driver rule (this function): never change a
+    # watched pin while that watcher's edge enables are on.
+    X2_EDGES = (3 << 5) | (3 << 14) | (3 << 21)     # resync rise/fall, ev0 rise/fall, ev1 rise/fall
+    X2_SETTLE = 2                                   # clocks from the re-point write to the arming write
+
+    def wait(self, clocks):
+        """Let at least `clocks` clocks pass before the next access (the transport's wait if it has one;
+        a transport that has none, such as the SPI host, takes far longer than this per access)."""
+        w = getattr(self.t, "wait", None)
+        if w is not None:
+            w(clocks)
+
+    def repoint_watch(self, lane, value):
+        """Write XCTRL2 = value (new watched pins and edge enables) without a false or missed edge from the
+        change itself. 1. edge enables off (old pins, other bits kept), latches ev0/ev1 cleared; 2. the new
+        pins written with the enables still off; 3. wait X2_SETTLE clocks (the RTL needs 2 from the clock
+        of that write; host writes in successive clocks are forbidden anyway); 4. latches cleared again;
+        5. the full value written (arms the watchers). An edge on a new pin before step 5 is not reported:
+        it happened before the watcher was armed."""
+        old = self.p5_shadow.get((lane, K.L_XCTRL2), 0)
+        self.set_xctrl2(lane, old & ~self.X2_EDGES)
+        self.lw(lane, K.L_STATUS, 0xC000)
+        self.set_xctrl2(lane, value & ~self.X2_EDGES)
+        self.wait(self.X2_SETTLE)
+        self.lw(lane, K.L_STATUS, 0xC000)
+        self.set_xctrl2(lane, value)
+
+    # ---- chip A1: quiescent drain of lane memory (REPORT8_A1 item 3) ----
+    LD_X = 0x80000000                               # `ld x, [A]`: A in bits 23:16
+    # clocks from the INSTR write to the X read: the injected word issues in the next clock, unless the stopped
+    # lane still has a delay (up to 31, counted down while the word waits) or an empty tick (1); the load reads
+    # the memory in its own clock and writes X at the end of the clock after. 1 + 31 + 1 + 2 = 35, rounded up.
+    # (Over SPI a read takes about 256 clocks before its data, so this is met by the bridge itself.)
+    DRAIN_WAIT = 40
+
+    def quiesce(self, settle=64):
+        """One CTRL write of 0: every lane and the core disabled, no restart, divider restart or step;
+        then `settle` clocks. Nothing else is written."""
+        self.ctrl_shadow = 0
+        self.write(K.R_CTRL, 0)
+        self.wait(settle)
+
+    def drain_lane_mem(self, lane, addrs):
+        """After quiesce(): per word, INSTR = `ld x, [A]` on the stopped lane, then read X. Precondition: the
+        lane's EVVEC enables are 0 or its event latches are clear and stay clear (an enabled event latch
+        makes the injected instruction take the vector instead; REPORT8_A1 item 3)."""
+        out = []
+        for a in addrs:
+            self.lw(lane, K.L_INSTR, self.LD_X | (a & 0xFF) << 16)
+            self.wait(self.DRAIN_WAIT)
+            out.append(self.lr(lane, K.L_X))
+        return out
 
     def set_clkdiv(self, lane, div):
         i = int(div)
@@ -279,12 +411,15 @@ class Kairos:
         return dict(fail=bool(st & 1), time=self.read(K.R_SHTIME), pins=self.read(K.R_SHPINS),
                     who=st >> 16 & 3, pc=(pc & 0xFF, pc >> 8 & 0xFF, pc >> 16 & 0x1FF))
 
-    def pin_config(self, pin, out_inv=0, in_inv=0, open_drain=0, bypass=0):
+    def pin_config(self, pin, out_inv=0, in_inv=0, open_drain=0, bypass=0, oe_inv=0):
+        """oe_inv (P5, uio pins): the pad drives while the direction bit is 0 and lets go while it is 1
+        (what Raspberry Pi's i2c.pio expects of the pad)."""
         reg = K.R_PINCFG + (pin >> 3)
         sh = (pin & 7) * 4
         cur = getattr(self, "_pincfg", [0, 0, 0, 0])
         self._pincfg = cur
-        cur[pin >> 3] = (cur[pin >> 3] & ~(0xF << sh)) | ((out_inv | in_inv << 1 | open_drain << 2 | bypass << 3) << sh)
+        cur[pin >> 3] = (cur[pin >> 3] & ~(0xF << sh)) | \
+            ((out_inv | in_inv << 1 | open_drain << 2 | (bypass | oe_inv) << 3) << sh)
         self.write(reg, cur[pin >> 3])
 
     def set_pindirs(self, lane, pins, value=1):
@@ -344,7 +479,7 @@ class Kairos:
         return {"stalled": s & 1, "timeout": s >> 1 & 1, "stuff_err": s >> 2 & 1, "bp": s >> 3 & 1,
                 "exec_pending": s >> 4 & 1, "late": s >> 5 & 1, "edge": s >> 6 & 1,
                 "edge_pol": s >> 7 & 1, "slot_busy": s >> 8 & 1, "man_ovf": s >> 9 & 1,
-                "fetch_busy": s >> 11 & 1,
+                "fetch_busy": s >> 11 & 1, "frozen": s >> 13 & 1, "ev0": s >> 14 & 1, "ev1": s >> 15 & 1,
                 "isc": s >> 16 & 63, "osc": s >> 24 & 63}
 
 
@@ -361,8 +496,8 @@ class ModelTransport:
     """Runs the Python model: each register access takes one clock cycle,
     and run(n) advances n cycles with an optional pin callback."""
 
-    def __init__(self, chip=None, pins=None):
-        self.chip = chip or K.Chip()
+    def __init__(self, chip=None, pins=None, cfg=None):
+        self.chip = chip or K.Chip(cfg)
         self.pins = pins or (lambda outs: (0, 0))   # outs -> (ui_in, uio_in)
         self.ui = 0
         self.uio = 0
@@ -403,6 +538,9 @@ class ModelTransport:
         for _ in range(n):
             self._cycle()
 
+    def wait(self, n):
+        self.run(n)
+
 
 class Recorder:
     # A transport that only records writes, so configuration sequences can be
@@ -413,6 +551,9 @@ class Recorder:
 
     def write(self, addr, value):
         self.ops.append((addr, value & 0xFFFFFFFF))
+
+    def wait(self, n):
+        self.ops.append((None, n))     # chip A1: a wait of n clocks, replayed by the host
 
     def read(self, addr):
         raise RuntimeError("Recorder cannot read; use the asynchronous host")

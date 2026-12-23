@@ -1,3 +1,5 @@
+// Kairos P5, chip A (layout feasibility trial). Lanes, core, memories, pin unit, logic cells, IRQ flags, shadow monitor, host register bus.
+// Made by lean_lane_rtl/scripts/mk_chip.py from the cost study's sources (lean_lane_rtl/variants, scripts/mk_*.py); edit those, not this file.
 /*
  * kairos_core.v (prototype P4) - two lanes, each with a private 256-word
  * program store; one RV32E core with a 512-word memory (program, data and
@@ -38,7 +40,9 @@ module kairos_core #(
     parameter L1_EDGE   = 0,
     parameter L1_SLOT   = 0,
     parameter L1_MANRX  = 0,
-    parameter L1_MATCH  = 0
+    parameter L1_MATCH  = 0,
+    parameter LH        = 2,   // GL_LEAN: FIFO size of every lane (log2 of the words per direction)
+    parameter LH0       = 2   // GL_LEAN: of lane 0
 ) (
     input  wire        clk,
     input  wire        rst_n,       // asynchronous reset, released after a rising edge
@@ -61,20 +65,26 @@ module kairos_core #(
 );
 
   localparam NL = 2;
+  localparam OEINV = 1'b1;
+  localparam ADOPT0 = 1;
 
   // ------------------------------------------------------------------ registers
-  reg [2:0]  ctrl_en;         // [0] lane 0, [1] lane 1, [2] core
-  reg [1:0]  step_req;
-  reg [7:0]  irq, inte;
+  reg [NL:0] ctrl_en;         // [k] lane k, [NL] core
+  reg [NL-1:0] step_req;
+  reg [7:0]  irq;
   reg [31:1] time_q;
-  reg [7:0]  fdebug;          // {txstall[1:0], txover[1:0], rxunder[1:0], rxstall[1:0]}
-  reg [15:0] cfg_oinv;        // per-pin configuration: output inversion (pads 0-15)
-  reg [31:0] cfg_iinv;        // input inversion (all 32 pins)
-  reg [7:0]  cfg_od;          // open drain (uio pads)
-  reg [19:0] cw_in  [0:NCELL-1];    // logic cells: four 5-bit input selects,
-  reg [NCELL-1:0] cw_ven, cw_ovr;   // drive virtual pin 24+k, override a pad,
-  reg [4:0]  cw_pin [0:NCELL-1];    // which pad,
-  reg [15:0] cw_lut [0:NCELL-1];    // truth table
+  reg [4*NL-1:0] fdebug;      // {txstall, txover, rxunder, rxstall}, NL bits each
+  // host-written configuration: per-pin output inversion (pads 0-15), input inversion (32 pins), open
+  // drain and output-enable inversion (uio pads); logic cells: four 5-bit input selects, drive virtual
+  // pin 24+k, override a pad, which pad, truth table
+  wire [7:0]  inte;
+  wire [15:0] cfg_oinv;
+  wire [31:0] cfg_iinv;
+  wire [7:0]  cfg_od, cfg_oeinv;
+  wire [19:0] cw_in  [0:NCELL-1];
+  wire [NCELL-1:0] cw_ven, cw_ovr;
+  wire [4:0]  cw_pin [0:NCELL-1];
+  wire [15:0] cw_lut [0:NCELL-1];
   reg [NCELL-1:0] cell_q;
   reg [23:0] p1, p2, n2, n3;
   reg [23:0] n1;              // falling-edge sample
@@ -82,7 +92,7 @@ module kairos_core #(
   reg [7:0]  pin_oe;          // logical output enables of the uio pins
   reg [23:0] pa;              // pad toggle flops, rising edge:  {uio_oe, uo_out, uio_out}
   reg [23:0] pb;              // pad toggle flops, falling edge
-  reg [1:0]  fetch_busy;
+  reg [NL-1:0] fetch_busy;
   // host access to the core memory
   reg        mp_w, mp_r;      // a write / a read is waiting for a free clock
   reg [8:0]  mp_addr;
@@ -91,9 +101,9 @@ module kairos_core #(
   reg        mcap_v;
   reg        memerr;          // a host access was lost (sticky)
   // shadow-execution monitor (SHMASK pins are withheld and compared with the wire)
-  reg [15:0] sh_mask;         // pins 0-15 in shadow: not driven, compared every clock half
-  reg [7:0]  sh_ctrl;         // [3:0] slack (half-cycles), [6:4] IRQ flag, [7] set it on a failure
-  reg [15:0] sh_adopt;        // lane 0: 1-bit OUT to these pins takes its data bit from the wire
+  wire [15:0] sh_mask;        // pins 0-15 in shadow: not driven, compared every clock half
+  wire [7:0]  sh_ctrl;        // [3:0] slack (half-cycles), [6:4] IRQ flag, [7] set it on a failure
+  wire [15:0] sh_adopt;       // lane 0: 1-bit OUT to these pins takes its data bit from the wire
   reg        sh_fail;         // sticky: the first mismatch has been recorded
   reg [4:0]  sh_run;          // consecutive mismatching half-cycle samples (saturates at 31)
   reg [31:0] sh_time;         // record: TIME of the half-cycle flagged
@@ -109,7 +119,7 @@ module kairos_core #(
 
   integer i, j;               // loop indexes of combinational blocks
   integer iq;                 // loop index of the clocked block
-  genvar g;
+  genvar g, gb;
 
   // ------------------------------------------------------------------ pads
   function [23:0] pad_state;   // {uio_oe, uo_out, uio_out} for logical values and enables
@@ -160,14 +170,18 @@ module kairos_core #(
     end else begin
       n1 <= raw;
       wn1 <= {8'd0, pad[15:8], 8'd0};   // V1: uo bank only
-      pb <= pad_state(pin_out[15:0], pin_oe, cfg_oinv, cfg_od) ^ pa;
+      pb <= pad_state(pin_out[15:0], pin_oe ^ cfg_oeinv, cfg_oinv, cfg_od) ^ pa;
     end
   end
 
   // ------------------------------------------------------------------ bus decode
-  wire       a_lane = (bus_addr[11:6] == 6'd1);                                // 0x040-0x07F
-  wire       a_ln   = bus_addr[5];
-  wire       a_pm   = (bus_addr[11:8] == 4'd1) || (bus_addr[11:8] == 4'd2);    // 0x100-0x2FF
+  localparam [6:0] A_END = 2 + NL;
+  localparam [3:0] PM_END = NL;
+  wire [6:0] a_blk  = bus_addr[11:5];
+  wire       a_lane = (a_blk >= 7'd2) && (a_blk < A_END);                      // 0x040, 0x060 (, 0x080)
+  wire [1:0] a_ln   = a_blk[1:0] - 2'd2;
+  wire       a_bank = (a_blk == 7'd5);                                          // 0x0A0: helper bank (GL_LEAN)
+  wire       a_pm   = (bus_addr[11:8] >= 4'd1) && (bus_addr[11:8] <= PM_END);   // 0x100 per lane
   wire       a_mem  = (bus_addr[11:9] == 3'b010);                              // 0x400-0x5FF
   wire       w_ctrl = bus_we && (bus_addr == 12'h001);
   wire [7:0] sh_irq;         // IRQ flag set by the shadow monitor's first failure (declared early, set below)
@@ -192,34 +206,41 @@ module kairos_core #(
   wire [7:0]  l_pc   [0:NL-1];
   wire [31:0] l_rxh  [0:NL-1];
   wire [1:0]  c_pop, c_push;
+  wire [2:0]  c_pop3 = {1'b0, c_pop};
+  wire [2:0]  c_push3 = {1'b0, c_push};
   wire [31:0] c_txd;
 
+  wire [32*NL-1:0] hp_d, hp_q;
+  wire [13*NL-1:0] hp_c;
+  wire [3*NL-1:0]  hp_rsel;
+  wire [16*NL-1:0] hp_f;
+  wire [24*NL-1:0] hp_sv;
+  wire [31:0]      hb_rd = 32'd0;
   generate
     for (g = 0; g < NL; g = g + 1) begin : g_lane
       wire sel = a_lane && (a_ln == g);
+      wire        lw;            // the lane stores into its program store
+      wire [3:0]  lws;
+      wire [31:0] lwd;
       assign pm_we[g] = bus_we && a_pm && (bus_addr[9:8] == g + 1);
-      kairos_pmem u_pmem (
-          .clk(clk), .we(pm_we[g]),
+      kairos_pmem_bm u_pmem (
+          .clk(clk), .we(pm_we[g] || lw),
           .addr(pm_we[g] ? bus_addr[7:0] : l_pma[g]),
-          .din(bus_wdata), .dout(l_ir[g])
+          .din(pm_we[g] ? bus_wdata : lwd),
+          .bm(pm_we[g] ? 32'hFFFF_FFFF : {{8{lws[3]}}, {8{lws[2]}}, {8{lws[1]}}, {8{lws[0]}}}),
+          .dout(l_ir[g])
       );
-      kairos_lane #(
-          .LANE(g),
-          .LH(g == 0 ? L0_LH : L1_LH),
-          .HAS_CRC(g == 0 ? L0_CRC : L1_CRC),
-          .HAS_EDGE(g == 0 ? L0_EDGE : L1_EDGE),
-          .HAS_SLOT(g == 0 ? L0_SLOT : L1_SLOT),
-          .HAS_MANRX(g == 0 ? L0_MANRX : L1_MANRX),
-          .HAS_MATCH(g == 0 ? L0_MATCH : L1_MATCH),
-          .HAS_ADOPT(g == 0 ? 1 : 0)
-      ) u_lane (
+      kairos_lane #(.LANE(g), .LH(g == 0 ? LH0 : LH), .HAS_CRC(g == 0), .HAS_EDGE(g == 0), .HAS_SLOT(g == 0), .HAS_MANRX(g == 0),
+                    .HAS_MATCH(g == 0), .HAS_ADOPT(g == 0 ? ADOPT0 : 0)) u_lane (
           .clk(clk), .rst_n(rst_n),
+          .rst_ln(rst_nn),
           .en(ctrl_en[g]),
           .step(step_req[g]),
           .restart(w_ctrl && bus_wdata[4 + g]),
           .divrestart(w_ctrl && bus_wdata[8 + g]),
           .bp_skip_set(w_ctrl && ((bus_wdata[g] && !ctrl_en[g]) || bus_wdata[12 + g])),
           .fetch_busy(fetch_busy[g]), .ir(l_ir[g]), .pm_addr(l_pma[g]),
+          .pm_host(pm_we[g]), .pm_we(lw), .pm_wstrb(lws), .pm_wdata(lwd),
           .pins(pins_bus), .n3_bus(n3_bus),
           .irq(irq), .time_now(time_r),
           .bus_we(bus_we && sel), .bus_rack(bus_rack && sel),
@@ -232,7 +253,7 @@ module kairos_core #(
           .ev_txover(l_txov[g]), .ev_rxunder(l_rxun[g]),
           .tx_level(l_txl[g]), .rx_level(l_rxl[g]),
           .tx_full(l_txfull[g]), .rx_full(l_rxfull[g]),
-          .c_push(c_push[g]), .c_wdata(c_txd), .c_pop(c_pop[g]),
+          .c_push(c_push3[g]), .c_wdata(c_txd), .c_pop(c_pop3[g]),
           .rx_head_o(l_rxh[g]), .rx_valid(l_rxv[g]), .tx_afull(l_txaf[g]), .tx_empty(l_txe[g]),
           .shfail(sh_fail), .adopt_m(g == 0 ? sh_adopt : 16'd0), .pc_o(l_pc[g])
       );
@@ -240,7 +261,7 @@ module kairos_core #(
   endgenerate
 
   // ------------------------------------------------------------------ the core and its memory
-  wire        c_run = ctrl_en[2];
+  wire        c_run = ctrl_en[NL];
   wire [8:0]  c_addr;
   wire        c_we, c_mreq;
   wire [31:0] c_wdata, mem_dout;
@@ -255,12 +276,13 @@ module kairos_core #(
 
   rv_core u_rv (
       .clk(clk), .rst_n(rst_n), .run(c_run),
+      .rst_ln(rst_nn),
       .mem_addr(c_addr), .mem_we(c_we), .mem_wdata(c_wdata), .mem_wstrb(c_wstrb),
       .mem_rdata(mem_dout), .mem_req(c_mreq),
       .pins(pins_bus), .outw({pin_out[31:24], pin_oe, pin_out[15:0]}),
       .pw_m(c_pm), .pw_v(c_pv),
-      .rx_valid(l_rxv), .rx_data0(l_rxh[0]), .rx_data1(l_rxh[1]), .rx_pop(c_pop),
-      .tx_full(l_txfull), .tx_afull(l_txaf), .tx_push(c_push), .tx_data(c_txd),
+      .rx_valid(l_rxv[1:0]), .rx_data0(l_rxh[0]), .rx_data1(l_rxh[1]), .rx_pop(c_pop),
+      .tx_full(l_txfull[1:0]), .tx_afull(l_txaf[1:0]), .tx_push(c_push), .tx_data(c_txd),
       .flags(c_flags), .irq_set(c_iset), .irq_clr(c_iclr),
       .halted(c_halted), .illegal(c_illegal), .late(c_late), .dbg_pc(c_pc)
   );
@@ -372,9 +394,9 @@ module kairos_core #(
       flevel[8*i +: 4]     = l_txl[i];
       flevel[8*i + 4 +: 4] = l_rxl[i];
       fdbg_rd[i]      = fdebug[i];
-      fdbg_rd[8 + i]  = fdebug[2 + i];
-      fdbg_rd[16 + i] = fdebug[4 + i];
-      fdbg_rd[24 + i] = fdebug[6 + i];
+      fdbg_rd[8 + i]  = fdebug[NL + i];
+      fdbg_rd[16 + i] = fdebug[2*NL + i];
+      fdbg_rd[24 + i] = fdebug[3*NL + i];
     end
   end
 
@@ -383,10 +405,12 @@ module kairos_core #(
       bus_rdata = mcap;
     end else if (a_lane) begin
       bus_rdata = l_rd[a_ln];
+    end else if (a_bank) begin
+      bus_rdata = hb_rd;
     end else begin
       case (bus_addr)
         12'h000: bus_rdata = 32'h4B41_4952;    // "KAIR"
-        12'h001: bus_rdata = {29'd0, ctrl_en};
+        12'h001: bus_rdata = {{(31-NL){1'b0}}, ctrl_en};
         12'h002: bus_rdata = fstat;
         12'h003: bus_rdata = fdbg_rd;
         12'h004: bus_rdata = flevel;
@@ -414,27 +438,82 @@ module kairos_core #(
   assign irq_line  = |(irq & inte);
   assign irq_flags = irq;
 
+  // ------------------------------------------------------------------ host-written configuration in latches
+  // One clock gate per word. A write in clock N opens the word's latches during the high half of clock
+  // N+1 (contract: cfg_d keeps its value during the clock after bus_we), so the new value is visible
+  // from the start of clock N+1, as with flip-flops.
+  wire        rst_l = rst_nn;
+  // the data of a host write, kept in a flop row for the clock in which the addressed latches are open
+  wire        ck_cfg;
+  reg  [31:0] cfg_wd;
+  kairos_cg u_g_cfg (.clk(clk), .en(bus_we), .gclk(ck_cfg));
+  always @(posedge ck_cfg or negedge rst_n) begin
+    if (!rst_n) cfg_wd <= 32'd0;
+    else cfg_wd <= bus_wdata;
+  end
+  wire [31:0] cfg_d = cfg_wd;
+  wire g_inte;
+  kairos_cg u_g_inte (.clk(clk), .en(bus_we && bus_addr == 12'h007), .gclk(g_inte));
+  kairos_lat #(.W(8)) u_l_inte (.rst_n(rst_l), .g(g_inte), .d(cfg_d[7:0]), .q(inte));
+  generate
+    for (g = 0; g < 4; g = g + 1) begin : g_pcfg         // PINCFG0-3: 4 bits per pin {oeinv, od, iinv, oinv}
+      wire       gp;
+      wire [7:0] d_oi, d_ii, d_od, d_oe;
+      for (gb = 0; gb < 8; gb = gb + 1) begin : g_b
+        assign d_oi[gb] = cfg_d[4*gb];
+        assign d_ii[gb] = cfg_d[4*gb + 1];
+        assign d_od[gb] = cfg_d[4*gb + 2];
+        assign d_oe[gb] = cfg_d[4*gb + 3];
+      end
+      kairos_cg u_g (.clk(clk), .en(bus_we && bus_addr[11:2] == 10'h004 && bus_addr[1:0] == g), .gclk(gp));
+      kairos_lat #(.W(8)) u_ii (.rst_n(rst_l), .g(gp), .d(d_ii), .q(cfg_iinv[8*g +: 8]));
+      if (g < 2) begin : g_oi
+        kairos_lat #(.W(8)) u_oi (.rst_n(rst_l), .g(gp), .d(d_oi), .q(cfg_oinv[8*g +: 8]));
+      end
+      if (g == 0) begin : g_od
+        kairos_lat #(.W(8)) u_od (.rst_n(rst_l), .g(gp), .d(d_od), .q(cfg_od));
+        if (OEINV) begin : g_oe
+          kairos_lat #(.W(8)) u_oe (.rst_n(rst_l), .g(gp), .d(d_oe), .q(cfg_oeinv));
+        end else begin : g_nooe
+          assign cfg_oeinv = 8'd0;
+        end
+      end
+      wire _unused = &{d_oi, d_od, d_oe, 1'b0};
+    end
+    for (g = 0; g < NCELL; g = g + 1) begin : g_cw         // CELLn: two words each
+      wire g0, g1;
+      kairos_cg u_g0 (.clk(clk), .en(bus_we && bus_addr[11:3] == 9'h004 && bus_addr[2:1] == g && !bus_addr[0]), .gclk(g0));
+      kairos_cg u_g1 (.clk(clk), .en(bus_we && bus_addr[11:3] == 9'h004 && bus_addr[2:1] == g && bus_addr[0]), .gclk(g1));
+      kairos_lat #(.W(27)) u_l0 (.rst_n(rst_l), .g(g0),
+          .d({cfg_d[31:27], cfg_d[26], cfg_d[25], cfg_d[22:18], cfg_d[16:12], cfg_d[10:6], cfg_d[4:0]}),
+          .q({cw_pin[g], cw_ovr[g], cw_ven[g], cw_in[g]}));
+      kairos_lat #(.W(16)) u_l1 (.rst_n(rst_l), .g(g1), .d(cfg_d[15:0]), .q(cw_lut[g]));
+    end
+  endgenerate
+  wire g_shm, g_shc, g_sha;
+  kairos_cg u_g_shm (.clk(clk), .en(bus_we && bus_addr == 12'h014), .gclk(g_shm));
+  kairos_cg u_g_shc (.clk(clk), .en(bus_we && bus_addr == 12'h015), .gclk(g_shc));
+  kairos_cg u_g_sha (.clk(clk), .en(bus_we && bus_addr == 12'h016), .gclk(g_sha));
+  kairos_lat #(.W(8)) u_l_shm (.rst_n(rst_l), .g(g_shm), .d(cfg_d[15:8]), .q(sh_mask[15:8]));     // V1: pins 8-15 only
+  kairos_lat #(.W(8)) u_l_shc (.rst_n(rst_l), .g(g_shc), .d(cfg_d[7:0]), .q(sh_ctrl));
+  kairos_lat #(.W(8)) u_l_sha (.rst_n(rst_l), .g(g_sha), .d(cfg_d[15:8]), .q(sh_adopt[15:8]));
+  assign sh_mask[7:0] = 8'd0;
+  assign sh_adopt[7:0] = 8'd0;
+
   // ------------------------------------------------------------------ state update
-  wire [7:0] fd_set = {l_txst, l_txov, l_rxun, l_rxst};
-  wire [7:0] fd_clr = {bus_wdata[25:24], bus_wdata[17:16], bus_wdata[9:8], bus_wdata[1:0]};
+  wire [4*NL-1:0] fd_set = {l_txst, l_txov, l_rxun, l_rxst};
+  wire [4*NL-1:0] fd_clr = {bus_wdata[24 +: NL], bus_wdata[16 +: NL], bus_wdata[8 +: NL], bus_wdata[0 +: NL]};
 
   always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-      ctrl_en <= 3'd0; step_req <= 2'd0; irq <= 8'd0; inte <= 8'd0; time_q <= 31'd0;
-      fdebug <= 8'd0; cell_q <= {NCELL{1'b0}};
+      ctrl_en <= {(NL+1){1'b0}}; step_req <= {NL{1'b0}}; irq <= 8'd0; time_q <= 31'd0;
+      fdebug <= {(4*NL){1'b0}}; cell_q <= {NCELL{1'b0}};
       p1 <= 24'd0; p2 <= 24'd0; n2 <= 24'd0; n3 <= 24'd0;
       pin_out <= 32'd0; pin_oe <= 8'd0; pa <= 24'd0;
-      cfg_oinv <= 16'd0; cfg_iinv <= 32'd0; cfg_od <= 8'd0;
-      cw_ven <= {NCELL{1'b0}}; cw_ovr <= {NCELL{1'b0}};
-      for (iq = 0; iq < NCELL; iq = iq + 1) begin
-        cw_in[iq] <= 20'd0;
-        cw_pin[iq] <= 5'd0;
-        cw_lut[iq] <= 16'd0;
-      end
-      fetch_busy <= 2'b11;
+      fetch_busy <= {NL{1'b1}};
       mp_w <= 1'b0; mp_r <= 1'b0; mp_addr <= 9'd0; mp_take <= 1'b0; mcap <= 32'd0; mcap_v <= 1'b0;
       memerr <= 1'b0;
-      sh_mask <= 16'd0; sh_ctrl <= 8'd0; sh_adopt <= 16'd0; sh_fail <= 1'b0; sh_run <= 5'd0;
+      sh_fail <= 1'b0; sh_run <= 5'd0;
       sh_time <= 32'd0; sh_pins <= 16'd0; sh_who <= 2'd0; sh_pc <= 25'd0; sh_own <= 32'd0;
       wp1 <= 24'd0; wp2 <= 24'd0; wn2 <= 24'd0; wn3 <= 24'd0;
     end else begin
@@ -446,11 +525,11 @@ module kairos_core #(
       cell_q <= cell_comb;
       pin_out <= {po_n[31:24], 8'd0, po_n[15:0]};
       pin_oe <= oe_n;
-      pa <= pad_state(val_h0, oe_h0, cfg_oinv, cfg_od) ^ pb;
+      pa <= pad_state(val_h0, oe_h0 ^ cfg_oeinv, cfg_oinv, cfg_od) ^ pb;
       fetch_busy <= pm_we;
 
       // control
-      step_req <= 2'd0;
+      step_req <= {NL{1'b0}};
       ctrl_en <= ctrl_en & {1'b1, ~l_halt};
       time_q <= time_q + 31'd1;
       fdebug <= fdebug | fd_set;
@@ -499,37 +578,16 @@ module kairos_core #(
       if (bus_we) begin
         case (bus_addr)
           12'h001: begin
-            ctrl_en <= bus_wdata[2:0];
-            step_req <= bus_wdata[13:12];
+            ctrl_en <= bus_wdata[NL:0];
+            step_req <= bus_wdata[12 +: NL];
           end
           12'h003: fdebug <= (fdebug & ~fd_clr) | fd_set;
           12'h005: irq <= (irq & ~iclr_all & ~bus_wdata[7:0]) | iset_all | sh_irq;
           12'h006: irq <= (irq & ~iclr_all) | iset_all | sh_irq | bus_wdata[7:0];
-          12'h007: inte <= bus_wdata[7:0];
           12'h008: time_q <= bus_wdata[31:1];
           12'h00D: if (bus_wdata[4]) memerr <= 1'b0;
-          12'h014: sh_mask <= {bus_wdata[15:8], 8'd0};     // V1: pins 8-15 only
-          12'h015: sh_ctrl <= bus_wdata[7:0];
-          12'h016: sh_adopt <= {bus_wdata[15:8], 8'd0};
           default: ;
         endcase
-        if (bus_addr[11:2] == 10'h004) begin        // PINCFG0-3: 4 bits per pin {-, od, iinv, oinv}
-          for (iq = 0; iq < 8; iq = iq + 1) begin
-            cfg_iinv[{bus_addr[1:0], 3'd0} + iq] <= bus_wdata[4*iq + 1];
-            if (!bus_addr[1]) cfg_oinv[{bus_addr[0], 3'd0} + iq] <= bus_wdata[4*iq];
-            if (bus_addr[1:0] == 2'd0) cfg_od[iq] <= bus_wdata[4*iq + 2];
-          end
-        end
-        if (bus_addr[11:3] == 9'h004 && bus_addr[2:1] < NCELL) begin   // CELLn: two words each
-          if (bus_addr[0]) begin
-            cw_lut[bus_addr[2:1]] <= bus_wdata[15:0];
-          end else begin
-            cw_in[bus_addr[2:1]]  <= {bus_wdata[22:18], bus_wdata[16:12], bus_wdata[10:6], bus_wdata[4:0]};
-            cw_ven[bus_addr[2:1]] <= bus_wdata[25];
-            cw_ovr[bus_addr[2:1]] <= bus_wdata[26];
-            cw_pin[bus_addr[2:1]] <= bus_wdata[31:27];
-          end
-        end
       end
     end
   end

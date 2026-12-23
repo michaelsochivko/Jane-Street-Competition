@@ -89,11 +89,11 @@ class _Transport:
 
 
 class Sim:
-    def __init__(self, clock_hz=60e6, host_timing="spi"):
+    def __init__(self, clock_hz=60e6, host_timing="spi", cfg=None):
         """host_timing: "spi" (register accesses take as long as on the real
         SPI link: about 236 cycles per write, 536 per read) or "fast" (1-2 cycles)."""
         self.clock_hz = float(clock_hz)
-        self.chip = K.Chip()
+        self.chip = K.Chip(cfg)
         self.k = Kairos(_Transport(self))
         self.write_cycles, self.read_cycles = (SPI_WRITE_CYCLES, SPI_READ_CYCLES) if host_timing == "spi" else (1, 2)
         self.ext_oe = self.ext_out = self.ext_pd = 0      # outside drivers of the uio lines
@@ -359,7 +359,7 @@ class Sim:
         c = self.chip.core
         d = {rv_isa.ABI[i]: c.regs[i] for i in range(1, 16)}
         d.update(pc=c.pc * 4, halted=c.halted, illegal=c.illegal, late=bool(c.late), waiting=c.xs == "wait",
-                 cycle=c.cycle, running=bool(self.chip.ctrl_en & K.CTRL_CORE))
+                 cycle=c.cycle, running=bool(self.chip.ctrl_en & self.chip.ctrl_core))
         return d
 
     def mem(self, addr, n=1):

@@ -1,0 +1,70 @@
+; HDQ byte register device. 1 us per lane tick at 50 MHz (divide by 50).
+; SET controls only the direction. The output latch is fixed at zero.
+.program hdq
+.pins in=uio2 out=uio2,1 set=uio2,1 jmp=uio2
+.shift in=right out=right
+.define MEM 896
+    set pins, 0
+idle:
+    set pindirs, 0
+    wait 0 gpio 2
+    nop [31]
+    nop [31]
+    nop [31]
+    nop [31]
+    nop [31]
+    jmp pin idle
+brk:
+    wait 1 gpio 2
+    call getbyte
+    mov y, isr
+    shr y, 24
+    mov x, y
+    and y, 127
+    and x, 128
+    jmp !x reply
+    call getbyte
+    mov x, isr
+    shr x, 24
+    stb x, [y+MEM]
+    jmp idle
+reply:
+    ldb x, [y+MEM]
+    mov osr, x
+    set y, 7 [31]
+    nop [19]
+send:
+    out x, 1
+    set pindirs, 1 [31]
+    jmp !x zero [6]
+    set pindirs, 0 [31]
+    nop [31]
+    nop [15]
+    jmp hold
+zero:
+    nop [31]
+    nop [31]
+    nop [15]
+    set pindirs, 0 [0]
+hold:
+    nop [31]
+    nop [31]
+    nop [21]
+    jmp y-- send
+    jmp idle
+getbyte:
+    mov isr, null
+    set x, 7
+bitloop:
+    wait 0 gpio 2
+    nop [31]
+    nop [31]
+    in pins, 1
+    nop [31]
+    nop [31]
+    nop [31]
+    jmp pin good
+    jmp brk
+good:
+    jmp x-- bitloop
+    ret

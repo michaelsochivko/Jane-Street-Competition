@@ -67,7 +67,11 @@ def _u32(v):
 class Core:
     """The core alone. step() advances one clock cycle."""
 
-    def __init__(self, mem=None, share=False):
+    def __init__(self, mem=None, share=False, nlane=2, p5=False):
+        self.nlane, self.p5 = nlane, p5
+        self.rxp = tuple(range(20, 20 + nlane))     # the read ports RX0, RX1 (, RX2)
+        self.peek = lambda lane, sel: 0             # set by the chip: lane state for `pget`
+        self.fmask_bits = 0xF0FFFF if nlane > 2 else 0xFFFF
         if share:
             self.mem = mem             # the chip's memory list itself (the host writes it too)
         else:
@@ -119,6 +123,8 @@ class Core:
             return self._rxd[0]
         if idx == 21:
             return self._rxd[1]
+        if idx == 22 and self.nlane > 2:
+            return self._rxd[2]                     # P5: RX2
         if idx == 24:
             return (self._pins >> self.insel_a) & 1
         if idx == 25:
@@ -152,7 +158,7 @@ class Core:
           busy: True when the core uses the memory port in this cycle (rule R7)"""
         ev = {}
         t = self.cycle
-        self._pins, self._flags, self._rxd = pins & M32, flags & 0xFFFF, rx_data
+        self._pins, self._flags, self._rxd = pins & M32, flags & self.fmask_bits, rx_data
         pins_now, evmask_now = self._pins, self.evmask        # as visible during this cycle
         pend = []                       # port writes that land at the end of this cycle
         x_done = True
@@ -271,6 +277,16 @@ class Core:
                     raise AssertionError(d.name)
             elif k == "fence":
                 pass
+            elif k == "pget":           # P5: a lane register, read one cycle earlier like a port
+                res = a
+            elif k == "pput":           # P5: write a lane register (lands at the end of this cycle)
+                if d.sel == 8:
+                    x_push = d.lane
+                    ev["push"] = (d.lane, a)
+                else:
+                    ev["pput"] = (d.lane, d.sel, a)
+            elif k == "pio":            # P5: one instruction for a lane, as the host's exec
+                ev["pio"] = (d.lane, a)
             else:                       # ebreak, ecall, illegal
                 self.xs = "halt"
                 self.halted = True
@@ -300,8 +316,9 @@ class Core:
         if x_redirect:
             busy = True
         if x_done and not x_redirect and t >= self.d_ready_at and not self.halted:
-            d = decode(self.w0)
-            rd_rx = [(d.use1 and d.rs1 == 20 + k) or (d.use2 and d.rs2 == 20 + k) for k in (0, 1)]
+            d = decode(self.w0, self.p5)
+            rxp = self.rxp
+            rd_rx = [(d.use1 and d.rs1 == r) or (d.use2 and d.rs2 == r) for r in rxp]
             wr_port = d.wr and d.kind != "load" and d.rd >= 16
             block = False
             for k in (0, 1):
@@ -309,12 +326,27 @@ class Core:
                     block = True
                 if wr_port and d.rd == 22 + k and (tx_full[k] or (tx_afull[k] and x_push == k)):
                     block = True
+            if self.p5:
+                if len(rxp) > 2 and rd_rx[2] and not rx_valid[2]:
+                    block = True
+                if d.kind in ("pget", "pput") and d.sel == 8 and d.lane < self.nlane:
+                    k = d.lane
+                    if d.kind == "pget":                # take a word from the lane's RX FIFO
+                        rd_rx[k] = True
+                        if not rx_valid[k]:
+                            block = True
+                    elif tx_full[k] or (tx_afull[k] and x_push == k):
+                        block = True                    # give a word to the lane's TX FIFO
             if not block:
                 busy = True
                 a = self._rs(d.rs1) if d.use1 else 0
                 b = self._rs(d.rs2) if d.use2 else 0
-                if rd_rx[0] or rd_rx[1]:
-                    ev["pop"] = [k for k in (0, 1) if rd_rx[k]]
+                if d.kind == "pget":
+                    a = self.peek(d.lane, d.sel) & M32
+                elif d.kind == "pio" and not d.use1:
+                    a = d.imm
+                if True in rd_rx:
+                    ev["pop"] = [k for k in range(len(rxp)) if rd_rx[k]]
                 pc = self.pc
                 self.x = (d, a, b, pc)
                 ev["sent"] = pc
@@ -349,7 +381,7 @@ class Core:
             elif r == 29:
                 self.evmask = v
             elif r == 30:
-                self.fmask = v & 0xFFFF
+                self.fmask = v & self.fmask_bits
             elif r == 31:
                 ev["irq"] = (v & 0xFF, (v >> 8) & 0xFF)
                 if v & 0x10000:

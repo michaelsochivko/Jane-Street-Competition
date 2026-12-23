@@ -2,7 +2,7 @@
 `timescale 1ns / 1ps
 
 /*
- * Testbench top for the cocotb tests. It instantiates the chip and models
+ * Testbench top for the cocotb tests of chip A (copied from entry_p4/test/tb.v; top renamed). It instantiates the chip and models
  * the board around it:
  *
  *  - ui_in is driven by the tests (host SPI pins and external inputs).
@@ -22,15 +22,18 @@
  */
 module tb ();
 
+  // No waveform by default (disk); compile with -DDUMP for one (pins only at gate level).
+`ifdef DUMP
   initial begin
     $dumpfile("tb.fst");
 `ifdef GL_TEST
-    $dumpvars(1, tb);        // gate level: the pins only (the whole netlist makes the dump huge)
+    $dumpvars(1, tb);
 `else
     $dumpvars(0, tb);
 `endif
     #1;
   end
+`endif
 
   reg clk;
   reg rst_n;
@@ -60,7 +63,7 @@ module tb ();
   wire VGND = 1'b0;
 `endif
 
-  tt_um_kairos_p4 user_project (
+  tt_um_kairos_p5 user_project (
 `ifdef USE_POWER_PINS
       .VPWR   (VPWR),
       .VGND   (VGND),

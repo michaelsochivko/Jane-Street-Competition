@@ -1,3 +1,5 @@
+// Kairos P5, chip A (layout feasibility trial). RV32E core, slim variant C4.
+// Made by lean_lane_rtl/scripts/mk_chip.py from the cost study's sources (lean_lane_rtl/variants, scripts/mk_*.py); edit those, not this file.
 /*
  * rv_core.v - the RV32E core of prototype P4: three stages, a fixed cycle
  * table and register-mapped timed I/O. It is the P3 core (lab/p3_rv32e) with
@@ -57,9 +59,38 @@
  */
 `default_nettype none
 
-module rv_core (
+// A register the program writes: flip-flops (LAT = 0: cleared by clr, written with d) or latches
+// (LAT = 1: opened in the high half of the clock after clr or we, data from the write buffer wb)
+module core_reg #(parameter W = 32, parameter LAT = 0) (
+    input wire clk, input wire rst_n, input wire clr, input wire we,
+    input wire [W-1:0] d, input wire [W-1:0] wb, output wire [W-1:0] q);
+  generate
+    if (LAT != 0) begin : g_l
+      wire g;
+      kairos_cg u_g (.clk(clk), .en(clr | we), .gclk(g));
+      kairos_lat #(.W(W)) u_l (.rst_n(rst_n), .g(g), .d(wb), .q(q));
+      wire _unused = &{d, 1'b0};
+    end else begin : g_f
+      reg [W-1:0] r;
+      always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) r <= {W{1'b0}};
+        else if (clr) r <= {W{1'b0}};
+        else if (we) r <= d;
+      end
+      assign q = r;
+      wire _unused = &{wb, 1'b0};
+    end
+  endgenerate
+endmodule
+
+module rv_core #(
+    parameter RF = 1,       // register file: 0 flops, 1 latches + write buffer, 2 latches written in the low half
+    parameter PL = 2,       // port registers in latches: 1 PINSEL/EVMASK/FMASK, 2 also DL and SNAP
+    parameter CG = 1        // 1: clock gates on the D/X register, IR, the skid register and EVT
+) (
     input  wire        clk,
     input  wire        rst_n,
+    input  wire        rst_ln,      // reset of the latches, released after a falling clock edge
     input  wire        run,         // 0: core held in reset (synchronous), ports cleared
 
     // 512 x 32 synchronous memory, one port
@@ -78,9 +109,9 @@ module rv_core (
 
     // lane FIFOs
     input  wire [1:0]  rx_valid,    // RX FIFO of lane k is not empty
+    output wire [1:0]  rx_pop,
     input  wire [31:0] rx_data0,    // its head
     input  wire [31:0] rx_data1,
-    output wire [1:0]  rx_pop,
     input  wire [1:0]  tx_full,
     input  wire [1:0]  tx_afull,    // exactly one free word
     output wire [1:0]  tx_push,
@@ -129,17 +160,17 @@ module rv_core (
   reg         w_first;     // first cycle of a wait
 
   // registers
-  reg  [511:0] rf;        // x0..x15, 32 bits each; x0 is never written and stays 0
+  wire [511:0] rf;        // x0..x15, 32 bits each; x0 is never written and stays 0
 
   // ports
   reg  [27:0] tcnt;        // TIME[31:4]; reads as the reader's execution cycle
-  reg  [31:0] dl;          // deadline, 1/16 clock units
-  reg  [31:0] snap;
-  reg  [31:0] evmask;
-  reg  [15:0] fmask;
-  reg  [4:0]  insel_a, insel_b;
-  reg  [4:0]  osel;
-  reg  [2:0]  odsel;
+  wire [31:0] dl;          // deadline, 1/16 clock units
+  wire [31:0] snap;
+  wire [31:0] evmask;
+  wire [15:0] fmask;
+  wire [4:0]  insel_a, insel_b;
+  wire [4:0]  osel;
+  wire [2:0]  odsel;
   reg         late_q;
   reg         ill_q;
   reg  [31:0] pins_prev;   // PIN one cycle ago
@@ -407,32 +438,144 @@ module rv_core (
   // ------------------------------------------------------------------
   // Sequential
   // ------------------------------------------------------------------
-  always @(posedge clk or negedge rst_n) begin
+  // ---- write buffer: the value written to a register or port, kept for the clock after the write.
+  // A latch row is opened in the high half of that clock, so a read in that clock passes through
+  // the open latch from the buffer, which does not change until the next rising edge.
+  wire        rst_l  = rst_ln;
+  wire        clr    = ~run;
+  wire [31:0] wb;
+  wire [31:0] wb_d   = run ? fwd_val : 32'd0;
+  wire        wb_ld  = clr | rf_we | pw;
+  generate
+    if (RF == 1 || PL != 0) begin : g_wb
+      wire       ck_wb;
+      reg [31:0] wb_q;
+      kairos_cg u_cwb (.clk(clk), .en(wb_ld), .gclk(ck_wb));
+      always @(posedge ck_wb or negedge rst_n) begin
+        if (!rst_n) wb_q <= 32'd0;
+        else wb_q <= wb_d;
+      end
+      assign wb = wb_q;
+    end else begin : g_nowb
+      assign wb = 32'd0;
+      wire _unused_wb = &{wb_d, wb_ld, 1'b0};
+    end
+  endgenerate
+
+  // ---- register file
+  wire [15:0] rf_row = rf_we ? (16'd1 << x_rd[3:0]) : 16'd0;
+  wire        clk_n  = ~clk;
+  assign rf[31:0] = 32'd0;
+  generate
+    for (gi = 1; gi < 16; gi = gi + 1) begin : g_rf
+      if (RF == 0) begin : g_ff
+        reg [31:0] q;
+        always @(posedge clk or negedge rst_n) begin
+          if (!rst_n) q <= 32'd0;
+          else if (rf_row[gi]) q <= fwd_val;
+        end
+        assign rf[32*gi +: 32] = q;
+      end else if (RF == 1) begin : g_lat          // from the write buffer, high half of the next clock
+        wire g;
+        kairos_cg u_g (.clk(clk), .en(rf_row[gi]), .gclk(g));
+        kairos_lat #(.W(32)) u_l (.rst_n(rst_l), .g(g), .d(wb), .q(rf[32*gi +: 32]));
+      end else begin : g_lat2                      // directly, low half of the write clock
+        wire g;
+        kairos_cg u_g (.clk(clk_n), .en(rf_row[gi]), .gclk(g));
+        kairos_lat #(.W(32)) u_l (.rst_n(rst_l), .g(g), .d(fwd_val), .q(rf[32*gi +: 32]));
+      end
+    end
+  endgenerate
+  wire _unused_rf = &{rf_row[0], clk_n, 1'b0};
+
+  // ---- port registers written by the program
+  wire [15:0] pw_dec = pw ? (16'd1 << pw_idx) : 16'd0;
+  core_reg #(.W(32), .LAT(PL >= 2)) u_dl   (.clk(clk), .rst_n((PL >= 2) ? rst_l : rst_n), .clr(clr), .we(pw_dec[0] | pw_dec[1]),
+                                            .d(alu_res), .wb(wb), .q(dl));
+  core_reg #(.W(32), .LAT(PL >= 2)) u_snap (.clk(clk), .rst_n((PL >= 2) ? rst_l : rst_n), .clr(clr), .we(pw_dec[10] | pw_dec[11]),
+                                            .d(alu_res), .wb(wb), .q(snap));
+  core_reg #(.W(18), .LAT(PL >= 1)) u_psel (.clk(clk), .rst_n((PL >= 1) ? rst_l : rst_n), .clr(clr), .we(pw_dec[12]),
+                                            .d({alu_res[26:24], alu_res[20:16], alu_res[12:8], alu_res[4:0]}),
+                                            .wb({wb[26:24], wb[20:16], wb[12:8], wb[4:0]}),
+                                            .q({odsel, osel, insel_b, insel_a}));
+  core_reg #(.W(32), .LAT(PL >= 1)) u_evm  (.clk(clk), .rst_n((PL >= 1) ? rst_l : rst_n), .clr(clr), .we(pw_dec[13]),
+                                            .d(alu_res), .wb(wb), .q(evmask));
+  core_reg #(.W(16), .LAT(PL >= 1)) u_fm   (.clk(clk), .rst_n((PL >= 1) ? rst_l : rst_n), .clr(clr), .we(pw_dec[14]),
+                                            .d(alu_res[15:0]), .wb(wb[15:0]), .q(fmask));
+
+  // ---- register groups with an enable: a hold path (CG = 0) or a gated clock (CG = 1)
+  wire        en_x   = run & x_done & d_adv;                    // D/X register
+  wire        en_ir  = run & ~redirect & ir_free;               // instruction register
+  wire        en_sk  = run & ~redirect & ~ir_free & fl_valid;   // skid register
+  wire        en_evt = clr | pin_chg;                           // EVT
+  wire        ck_x, ck_ir, ck_sk, ck_evt;
+  generate
+    if (CG != 0) begin : g_cg
+      kairos_cg u_cx  (.clk(clk), .en(en_x),   .gclk(ck_x));
+      kairos_cg u_cir (.clk(clk), .en(en_ir),  .gclk(ck_ir));
+      kairos_cg u_csk (.clk(clk), .en(en_sk),  .gclk(ck_sk));
+      kairos_cg u_cev (.clk(clk), .en(en_evt), .gclk(ck_evt));
+    end else begin : g_nocg
+      assign ck_x = clk;
+      assign ck_ir = clk;
+      assign ck_sk = clk;
+      assign ck_evt = clk;
+    end
+  endgenerate
+  wire        q_x   = (CG != 0) | en_x;
+  wire        q_ir  = (CG != 0) | en_ir;
+  wire        q_sk  = (CG != 0) | en_sk;
+  wire        q_evt = (CG != 0) | en_evt;
+
+  always @(posedge ck_x or negedge rst_n) begin
     if (!rst_n) begin
-      fa <= 9'h1FF; fl_valid <= 1'b0;
-      ir <= 32'd0; ir_pc <= 9'd0; ir_valid <= 1'b0;
-      sk <= 32'd0; sk_pc <= 9'd0; sk_valid <= 1'b0;
-      x_valid <= 1'b0; xst <= XS_RUN;
       xa <= 32'd0; xb <= 32'd0; x_imm <= 11'd0; x_pc <= 9'd0; x_rd <= 5'd0; x_f3 <= 3'd0;
       x_wr <= 1'b0; x_load <= 1'b0; x_store <= 1'b0; x_branch <= 1'b0; x_jalr <= 1'b0;
       x_wait <= 1'b0; x_halt <= 1'b0; x_ill <= 1'b0; x_sub <= 1'b0; x_shr <= 1'b0; x_sha <= 1'b0;
-      x_sel <= 7'd0; x_alo <= 2'd0; w_first <= 1'b0;
-      rf <= 512'd0;
-      tcnt <= 28'd1; dl <= 32'd0; snap <= 32'd0; evmask <= 32'd0; fmask <= 16'd0;
-      insel_a <= 5'd0; insel_b <= 5'd0; osel <= 5'd0; odsel <= 3'd0; late_q <= 1'b0; ill_q <= 1'b0;
-      pins_prev <= 32'd0; evt <= 28'd0;
+      x_sel <= 7'd0;
+    end else if (q_x) begin
+      xa <= d_a; xb <= d_b; x_imm <= imm11; x_pc <= ir_pc; x_rd <= d_rd; x_f3 <= f3;
+      x_wr <= d_wr; x_load <= d_load; x_store <= d_store; x_branch <= d_branch; x_jalr <= d_jalr;
+      x_wait <= d_wait; x_halt <= d_halt; x_ill <= d_ill;
+      x_sub <= d_sub; x_shr <= f3[2]; x_sha <= ir[30]; x_sel <= d_sel;
+    end
+  end
+  always @(posedge ck_ir or negedge rst_n) begin
+    if (!rst_n) begin
+      ir <= 32'd0; ir_pc <= 9'd0;
+    end else if (q_ir) begin
+      ir <= in_word; ir_pc <= in_pc;
+    end
+  end
+  always @(posedge ck_sk or negedge rst_n) begin
+    if (!rst_n) begin
+      sk <= 32'd0; sk_pc <= 9'd0;
+    end else if (q_sk) begin
+      sk <= mem_rdata; sk_pc <= fa;
+    end
+  end
+  always @(posedge ck_evt or negedge rst_n) begin
+    if (!rst_n) evt <= 28'd0;
+    else if (q_evt) evt <= run ? tcnt : 28'd0;
+  end
+
+  always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      fa <= 9'h1FF; fl_valid <= 1'b0;
+      ir_valid <= 1'b0; sk_valid <= 1'b0;
+      x_valid <= 1'b0; xst <= XS_RUN;
+      x_alo <= 2'd0; w_first <= 1'b0;
+      tcnt <= 28'd1; late_q <= 1'b0; ill_q <= 1'b0;
+      pins_prev <= 32'd0;
     end else begin
       pins_prev <= pins;
 
       if (!run) begin
         fa <= 9'h1FF; fl_valid <= 1'b0; ir_valid <= 1'b0; sk_valid <= 1'b0;
         x_valid <= 1'b0; xst <= XS_RUN; w_first <= 1'b0;
-        tcnt <= 28'd1; dl <= 32'd0; snap <= 32'd0; evmask <= 32'd0; fmask <= 16'd0;
-        insel_a <= 5'd0; insel_b <= 5'd0; osel <= 5'd0; odsel <= 3'd0; late_q <= 1'b0; ill_q <= 1'b0;
-        evt <= 28'd0;
+        tcnt <= 28'd1; late_q <= 1'b0; ill_q <= 1'b0;
       end else begin
         tcnt <= tcnt + 28'd1;
-        if (pin_chg) evt <= tcnt;
 
         // ---- fetch ----
         if (issue) fa <= mem_addr;
@@ -443,12 +586,8 @@ module rv_core (
         end else begin
           if (ir_free) begin
             ir_valid <= in_valid;
-            ir       <= in_word;
-            ir_pc    <= in_pc;
             sk_valid <= 1'b0;
           end else if (fl_valid) begin
-            sk       <= mem_rdata;
-            sk_pc    <= fa;
             sk_valid <= 1'b1;
           end
         end
@@ -458,12 +597,6 @@ module rv_core (
         if (x_done) begin
           xst     <= XS_RUN;
           x_valid <= d_adv;
-          if (d_adv) begin
-            xa <= d_a; xb <= d_b; x_imm <= imm11; x_pc <= ir_pc; x_rd <= d_rd; x_f3 <= f3;
-            x_wr <= d_wr; x_load <= d_load; x_store <= d_store; x_branch <= d_branch; x_jalr <= d_jalr;
-            x_wait <= d_wait; x_halt <= d_halt; x_ill <= d_ill;
-            x_sub <= d_sub; x_shr <= f3[2]; x_sha <= ir[30]; x_sel <= d_sel;
-          end
         end else if (x_first) begin
           xst     <= x_halt ? XS_HALT : x_wait ? XS_WAIT : XS_MEM2;
           w_first <= x_wait;
@@ -471,27 +604,9 @@ module rv_core (
           if (x_halt) ill_q <= x_ill;
         end
 
-        // ---- register write ----
-        if (rf_we) rf[{x_rd[3:0], 5'd0} +: 32] <= fwd_val;
-
         // ---- ports ----
         if (late_set) late_q <= 1'b1;
-        if (pw) begin
-          case (pw_idx)
-            4'd0, 4'd1: dl <= alu_res;
-            4'd10, 4'd11: snap <= alu_res;
-            4'd12: begin
-              insel_a <= alu_res[4:0];
-              insel_b <= alu_res[12:8];
-              osel    <= alu_res[20:16];
-              odsel   <= alu_res[26:24];
-            end
-            4'd13: evmask <= alu_res;
-            4'd14: fmask <= alu_res[15:0];
-            4'd15: if (alu_res[16]) late_q <= 1'b0;
-            default: ;
-          endcase
-        end
+        if (pw_dec[15] && alu_res[16]) late_q <= 1'b0;
       end
     end
   end
@@ -539,6 +654,12 @@ module rv_core (
     else f_req_q <= run & mem_req;
   end
 
+`ifdef FORMAL_MC
+  (* gclk *) reg f_gclk;
+  reg f_ck = 1'b0;
+  always @(posedge f_gclk) f_ck <= ~f_ck;
+  always @(*) assume (clk == f_ck);
+`endif
   // reset: low in the first step, high afterwards
   always @* if ($initstate) assume (!rst_n); else assume (rst_n);
 
@@ -568,7 +689,7 @@ module rv_core (
       S11: assert (!x_valid || !x_wait || !(x_load || x_store || x_branch || x_halt));
       // ---- cheap extras ----
       X0_is_zero:  assert (rf[31:0] == 32'd0);
-      POP_VALID:   assert ((rx_pop & ~rx_valid) == 2'b00);
+      POP_VALID:   assert ((rx_pop & ~rx_valid) == 0);
       // the memory port: the core reads the memory's output only in the clock after one of
       // its own requests, so an access by anybody else in a clock without a request
       // (mem_req = 0) can change neither what the core fetches nor what it loads

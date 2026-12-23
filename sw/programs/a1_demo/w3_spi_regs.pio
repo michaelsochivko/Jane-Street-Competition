@@ -1,0 +1,110 @@
+; W3: mutable SPI register device (mode 0) on ONE lane, no core. Model only.
+; Adapted from p5_model/sw/programs/p5.pio `spi_regs1` (pins changed to the contract's; logic unchanged).
+; 128 one-byte registers in the lane's own memory (words 224-255 = bytes 896-1023).
+; CS_N = ui4 (pin 20), SCK = ui5 (pin 21), MOSI = ui6 (pin 22, also the JMP pin), MISO = uio0.
+; Lane at the full clock.
+;
+; Deselection: event latch 0 watches CS_N for a rising edge and takes the event vector, so a
+; deselect aborts whatever the lane is doing; a byte that is not complete is never stored.
+; Read speed: the word holding the four candidate registers is loaded while the last two address
+; bits arrive; those two bits then only choose a shift (jmp pin).
+.program spi_regs
+.side_set 1 opt pindirs         ; side-set = the direction of MISO
+.pins in=ui6 out=uio0,1 set=uio0,1 side=uio0 jmp=ui6
+.shift in=left out=left
+.ev0 pin=ui4 edge=rise
+.evvec desel ev0
+.define CSN 20
+.define SCK 21
+.define REGW 224                ; first word of the register file
+.define REGB 896                ; its first byte
+desel:                          ; event vector: CS_N rose
+    jmp ev0 entry       side 0  ; release MISO, and read the latch: the vector can be taken again
+public entry:
+    wait 0 gpio CSN             ; selected
+    set pins, 0         side 1  ; drive MISO, value 0
+    mov isr, null
+    wait 1 gpio SCK             ; command bit 7
+    jmp pin rd                  ; MOSI = 1: read
+; ---- write ----------------------------------------------------------------
+    set x, 6
+wa: wait 0 gpio SCK
+    wait 1 gpio SCK
+    in pins, 1                  ; address bits 6..0
+    jmp x-- wa
+    mov y, isr
+    sub y, 1                    ; (every byte starts with y = y + 1)
+wb: wait 0 gpio SCK
+    wait 1 gpio SCK
+    in pins, 1                  ; data bit 7
+    add y, 1
+    wait 0 gpio SCK
+    wait 1 gpio SCK
+    in pins, 1                  ; data bit 6
+    and y, 127                  ; the address wraps from 127 to 0
+    set x, 5
+wl: wait 0 gpio SCK
+    wait 1 gpio SCK
+    in pins, 1                  ; data bits 5..0
+    jmp x-- wl
+    stb isr, [y+REGB]           ; store the byte (the low 8 bits of the ISR) at the eighth rising edge
+    jmp wb
+; ---- read -----------------------------------------------------------------
+rd: set x, 4
+ra: wait 0 gpio SCK
+    wait 1 gpio SCK
+    in pins, 1                  ; address bits 6..2: the word index
+    jmp x-- ra
+    mov y, isr
+    ld x, [y+REGW]              ; the four candidate registers
+    wait 0 gpio SCK
+    wait 1 gpio SCK
+    in pins, 1                  ; address bit 1
+    jmp pin a1
+    shl x, 16
+a1: wait 0 gpio SCK
+    wait 1 gpio SCK             ; address bit 0: the command's last rising edge
+    in pins, 1
+    jmp pin a0
+    shl x, 8                    ; now the chosen register is in x[31:24]
+a0: mov pins, ::x               ; reply bit 7
+    wait 0 gpio SCK             ; the command's last falling edge
+    mov osr, x
+    out null, 1
+    wait 1 gpio SCK             ; the controller samples bit 7
+    wait 0 gpio SCK
+    out pins, 1                 ; bit 6
+    mov y, isr                  ; y = the address
+    add y, 1
+    jmp r5
+rb: wait 1 gpio SCK
+    wait 0 gpio SCK
+    out pins, 1                 ; bit 6
+    add y, 1
+r5: wait 1 gpio SCK
+    wait 0 gpio SCK
+    out pins, 1                 ; bit 5
+    and y, 127
+    wait 1 gpio SCK
+    wait 0 gpio SCK
+    out pins, 1                 ; bit 4
+    ldb x, [y+REGB]             ; the next register
+    wait 1 gpio SCK
+    wait 0 gpio SCK
+    out pins, 1                 ; bit 3
+    shl x, 24
+    wait 1 gpio SCK
+    wait 0 gpio SCK
+    out pins, 1                 ; bit 2
+    wait 1 gpio SCK
+    wait 0 gpio SCK
+    out pins, 1                 ; bit 1
+    wait 1 gpio SCK
+    wait 0 gpio SCK
+    out pins, 1                 ; bit 0
+    wait 1 gpio SCK
+    wait 0 gpio SCK
+    mov pins, ::x               ; bit 7 of the next register
+    mov osr, x
+    out null, 1
+    jmp rb

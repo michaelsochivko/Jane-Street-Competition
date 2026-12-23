@@ -40,7 +40,24 @@ MOV_XSRC = {"crc": 0, "time": 1, "edge": 2, "check": 3, "mask": 4, "match": 5, "
 SET_DST = {"pins": 0, "x": 1, "y": 2, "pindirs": 4}
 FLAG_BITS = {"timeout": 7, "at": 6}
 CODER_FLAGS = {"crc": 5, "nrzi": 4, "stuff": 3, "man": 2, "noadopt": 1}
-COND2 = {"shfail": 1}        # second condition table, selected by word bit 28
+COND2 = {"shfail": 1, "ev0": 2, "ev1": 3}   # second condition table, selected by word bit 28 (ev0, ev1: P5)
+
+# ---- P5 extended class: word bit 31 = 1 (see ENCODING.md; the layout of the RTL prototype V4) ----
+#   [30:27] xop  [25:24] r  [23:16] k  [15:13] m  [12:8] side-set / delay  [7:0] a
+XOPS = {"ld": 0, "st": 1, "ldb": 2, "stb": 3, "and": 4, "or": 5, "xor": 6, "shl": 7, "shr": 8,
+        "li": 9, "lih": 10, "call": 11, "ret": 12, "mvlr": 13, "add": 14, "sub": 15}
+XREG = {"x": 0, "y": 1, "isr": 2, "osr": 3}
+XSRC = {"x": 1, "y": 2, "isr": 6, "osr": 7}     # register operand of and/or/xor: PIO's source codes
+_XREG_N = {v: k for k, v in XREG.items()}
+_XOP_N = {v: k for k, v in XOPS.items()}
+EDGE_MODE = {"off": 0, "rise": 1, "fall": 2, "both": 3}
+# .resync mode: bit 0 anchor, bit 1 track (register 0x1D bits 7 and 8); trackx = track with the model-only
+# experimental rule (register bit 30)
+RESYNC_MODE = {"off": 0, "anchor": 1, "track": 2, "both": 3, "trackx": 2 | 1 << 23}
+
+
+def xword(xop, r=0, k=0, m=0, a=0):
+    return 1 << 31 | xop << 27 | (r & 3) << 24 | (k & 0xFF) << 16 | (m & 7) << 13 | (a & 0xFF)
 
 PIN_NAMES = {}
 for _i in range(8):
@@ -69,6 +86,7 @@ class Program:
         self.sideset_opt = False
         self.sideset_pindirs = False
         self.config = {}         # field -> value, applied by the loader
+        self.data = set()        # indexes of words that are data (.word), not instructions
         self.lines = []          # (address, source line) for listings
         self.warnings = []       # assembler warnings (also printed to stderr)
         self._nocount = {}       # .pins field given without a count -> source line
@@ -145,6 +163,10 @@ def assemble(text):
                     if d in (".pio_version", ".lang_opt"):
                         continue
                     raise AsmError(f"{d} before .program")
+                if d == ".word":             # P5: data words in the lane's memory (comma separated)
+                    for v in rest.split(","):
+                        pending.append((".word " + v.strip(), lineno))
+                    continue
                 _directive(prog, d, rest, len(pending), lineno)
                 continue
             if prog is None:
@@ -187,10 +209,20 @@ def _directive(prog, d, rest, addr, lineno):
         prog.wrap_target = addr
     elif d == ".wrap":
         prog.wrap = addr - 1
-    elif d in (".word", ".xword"):
-        prog.lines.append((addr, rest))
-        prog.words.append(None)  # placeholder, filled by _finish via pending? keep simple:
-        raise AsmError(".word is not supported inside Kairos programs yet")
+    elif d == ".resync":         # P5: .resync pin=ui3 edge=fall mode=anchor|track|both|trackx
+        kv = _kv(rest)
+        cfg["resync"] = (_pin(kv["pin"], D), EDGE_MODE[kv.get("edge", "fall").lower()],
+                         RESYNC_MODE[kv.get("mode", "track").lower()])
+    elif d in (".ev0", ".ev1"):  # P5: .ev0 pin=ui3 edge=rise|fall|both
+        kv = _kv(rest)
+        cfg[d[1:]] = (_pin(kv["pin"], D), EDGE_MODE[kv.get("edge", "both").lower()])
+    elif d == ".evvec":          # P5: .evvec LABEL ev0|ev1|both
+        cfg["evvec_label"] = toks[0]
+        cfg["evvec_en"] = {"ev0": 1, "ev1": 2, "both": 3}[low[1] if len(low) > 1 else "both"]
+    elif d == ".out_sticky":     # P5 (PIO OUT_STICKY)
+        cfg["out_sticky"] = 1
+    elif d == ".out_en":         # P5 (PIO INLINE_OUT_EN): .out_en BIT
+        cfg["out_en_sel"] = _num(toks[0], D)
     elif d in (".lang_opt", ".pio_version", ".mov_status"):
         if d == ".mov_status":
             _status(cfg, low, D)
@@ -329,7 +361,11 @@ def _finish(prog, pending):
         prog.wrap = len(pending) - 1
     for addr, (text, lineno) in enumerate(pending):
         try:
-            word, reloc = _encode(prog, text)
+            if text.startswith(".word "):
+                word, reloc = _num(text[6:], prog.defines) & 0xFFFFFFFF, False
+                prog.data.add(addr)
+            else:
+                word, reloc = _encode(prog, text)
         except AsmError as e:
             raise AsmError(f"line {lineno}: {e} ({text!r})") from None
         prog.words.append(word)
@@ -338,7 +374,7 @@ def _finish(prog, pending):
         prog.lines.append((addr, text))
     if len(prog.words) > MAX_WORDS:
         raise AsmError(f"program {prog.name} has {len(prog.words)} instructions (max {MAX_WORDS})")
-    for key in ("tmo_vector_label", "break_label"):
+    for key in ("tmo_vector_label", "break_label", "evvec_label"):
         if key in prog.config:
             lab = prog.config[key]
             if lab not in prog.labels:
@@ -374,6 +410,11 @@ def _split_mods(text, prog):
 
 def _encode(prog, text):
     D = prog.defines
+    mem = None
+    m = re.match(r"^\s*(ld|st|ldb|stb)\s+(\w+)\s*,\s*\[([^\]]*)\](.*)$", text, re.I)
+    if m:                        # the first [...] of a memory instruction is its address, not a delay
+        mem = m.group(3).strip()
+        text = f"{m.group(1)} {m.group(2)}, 0 {m.group(4)}"
     op, args, side, delay, flags = _split_mods(text, prog)
     E = 0
     reloc = False
@@ -389,7 +430,60 @@ def _encode(prog, text):
         op, al, a = "mov", ["y", "y"], ["y", "y"]
 
     c2 = False
-    if op == "jmp":
+    if op in ("ld", "st", "ldb", "stb"):
+        if mem is None or al[0] not in XREG:
+            raise AsmError(f"{op} needs: {op} x|y|isr|osr, [address]")
+        base, kt = 0, mem
+        mm = re.match(r"^(x|y)\s*(?:\+\s*(.+))?$", mem, re.I)
+        if mm:
+            base, kt = XREG[mm.group(1).lower()] + 1, (mm.group(2) or "0")
+        k, reloc = target(kt.strip())
+        byte = op in ("ldb", "stb")
+        if reloc and byte:
+            k *= 4
+        if not 0 <= k <= (1023 if byte else 255):
+            raise AsmError(f"address constant {k} out of range (0..{1023 if byte else 255})")
+        word = xword(XOPS[op], XREG[al[0]], k, base, k >> 8)      # bytes: address = {a[1:0], k}
+    elif op in ("and", "or", "xor") or (op in ("add", "sub") and len(al) == 2 and al[0] in ("x", "y")
+                                         and al[1] not in MOV_SRC and re.fullmatch(r"[\d(].*|0x.*", al[1])
+                                         and _num(a[1], D) > 31):
+        # and/or/xor with a register or a 16-bit constant; add/sub with a constant above 31 (a constant
+        # up to 31 and a register operand keep P4's words)
+        if len(al) != 2 or al[0] not in ("x", "y"):
+            raise AsmError(f"{op} destination must be x or y")
+        if al[1] in XSRC:
+            word = xword(XOPS[op], XREG[al[0]], 0, 0, XSRC[al[1]])
+        else:
+            v = _num(a[1], D)
+            if not 0 <= v <= 0xFFFF:
+                raise AsmError(f"{op} source must be x, y, isr, osr or a number 0..65535")
+            word = xword(XOPS[op], XREG[al[0]], v >> 8, 4, v)
+    elif op in ("shl", "shr"):
+        if len(al) != 2 or al[0] not in ("x", "y"):
+            raise AsmError(f"{op} needs x or y and a shift of 1..31")
+        v = _num(a[1], D)
+        if not 1 <= v <= 31:
+            raise AsmError(f"{op} needs x or y and a shift of 1..31")
+        word = xword(XOPS[op], XREG[al[0]], 0, 0, v)
+    elif op in ("li", "lih"):
+        if len(al) != 2 or al[0] not in XREG:
+            raise AsmError(f"{op} destination must be x, y, isr or osr")
+        v, reloc = target(a[1])
+        if not 0 <= v <= 0xFFFF:
+            raise AsmError(f"{op} constant {v} out of range (0..65535)")
+        word = xword(XOPS[op], XREG[al[0]], v >> 8, 0, v)
+    elif op == "call":
+        dest, reloc = target(a[0])
+        if not 0 <= dest < MAX_WORDS:
+            raise AsmError(f"call target {dest} out of range")
+        word = xword(XOPS[op], 0, 0, 0, dest)
+    elif op == "ret":
+        word = xword(XOPS[op])
+    elif op == "mov" and len(al) == 2 and "lr" in al:
+        if sorted(al) != ["lr", "y"]:
+            raise AsmError("mov with lr: the other operand must be y (mov y, lr / mov lr, y)")
+        word = xword(XOPS["mvlr"], 0, 0, int(al[0] == "lr"), 0)
+    elif op == "jmp":
         toks = args.replace(",", " ").split()
         cond = toks[0].lower() if len(toks) > 1 else ""
         dest, reloc = target(toks[-1])
@@ -519,6 +613,8 @@ def _encode(prog, text):
     else:
         raise AsmError(f"unknown instruction {op}")
 
+    if word >> 31 & 1 and flags:
+        raise AsmError(f"{', '.join(sorted(flags))} cannot be used with {op}")
     for f in flags:
         if f in FLAG_BITS:
             E |= 1 << FLAG_BITS[f]
@@ -545,7 +641,30 @@ def _encode(prog, text):
 
 
 def relocate(word, offset):
-    """A JMP word with its 8-bit target moved by `offset` (used by loaders)."""
+    """A word that holds an address inside its own program, moved by `offset` (used by loaders):
+    a JMP (8-bit target), or in the P5 extended class a call (target), ld/st (word address),
+    ldb/stb (byte address) or li (constant = word address)."""
+    if word >> 31 & 1:
+        xop = word >> 27 & 15
+        if xop == XOPS["call"]:
+            t = (word & 0xFF) + offset
+            if not 0 <= t < MAX_WORDS:
+                raise AsmError(f"relocated call target {t} out of range")
+            return (word & ~0xFF) | t
+        if xop <= XOPS["st"]:
+            k = (word >> 16 & 0xFF) + offset
+            if not 0 <= k <= 255:
+                raise AsmError(f"relocated address {k} out of range")
+            return (word & ~0x00FF0000) | k << 16
+        if xop <= XOPS["stb"]:
+            k = ((word & 3) << 8 | (word >> 16 & 0xFF)) + 4 * offset
+            if not 0 <= k <= 1023:
+                raise AsmError(f"relocated address {k} out of range")
+            return (word & ~0x00FF0003) | (k & 0xFF) << 16 | k >> 8
+        if xop == XOPS["li"]:
+            k = ((word >> 16 & 0xFF) << 8 | (word & 0xFF)) + offset
+            return (word & ~0x00FF00FF) | (k >> 8 & 0xFF) << 16 | (k & 0xFF)
+        raise AsmError("this extended instruction holds no address")
     t = ((word >> 24 & 7) << 5 | (word & 0x1F)) + offset
     if not 0 <= t < MAX_WORDS:
         raise AsmError(f"relocated jump target {t} out of range")
@@ -584,7 +703,33 @@ def disasm(word, sideset_bits=0, sideset_opt=False):
     delay = ds & ((1 << (5 - nb)) - 1)
     ss = ds >> (5 - nb) if nb else None
     flags = []
-    if op == 0:
+    if word >> 31 & 1:           # P5 extended class
+        xop, reg, k, m = word >> 27 & 15, _XREG_N[word >> 24 & 3], word >> 16 & 0xFF, word >> 13 & 7
+        name = _XOP_N.get(xop, "?")
+        op = 0                   # (no trailing flags)
+        E = 0
+        d = "y" if word >> 24 & 1 else "x"
+        if xop <= 3:
+            kk = (arg & 3) << 8 | k if xop >= 2 else k
+            base = {0: "", 1: "x", 2: "y", 3: ""}[m & 3]
+            adr = f"{base}+{kk}" if base and kk else base or str(kk)
+            s = f"{name} {reg}, [{adr}]"
+        elif xop in (4, 5, 6, 14, 15):
+            if m >> 2 & 1:
+                s = f"{name} {d}, {k << 8 | arg}"
+            else:
+                s = f"{name} {d}, " + (("osr" if arg & 1 else "isr") if arg & 4 else ("x" if arg & 1 else "y"))
+        elif xop in (7, 8):
+            s = f"{name} {d}, {arg & 31}"
+        elif xop in (9, 10):
+            s = f"{name} {reg}, {k << 8 | arg:#x}"
+        elif xop == 11:
+            s = f"call {arg}"
+        elif xop == 12:
+            s = "ret"
+        else:
+            s = "mov lr, y" if m & 1 else "mov y, lr"
+    elif op == 0:
         code, inv = E & 0x1F, E >> 5 & 1
         if code:
             c = ("!" if inv else "") + (_COND2_N.get(code, "?") if F >> 4 & 1 else _COND_N[code]) + " "

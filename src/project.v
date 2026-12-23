@@ -1,3 +1,5 @@
+// Kairos P5, chip A (layout feasibility trial). Top module (P4's project.v with the new name; the configuration is fixed in kairos_core.v).
+// Made by lean_lane_rtl/scripts/mk_chip.py from entry_p4/src; edit those, not this file.
 /*
  * Kairos P4 - a protocol engine with three programmable engines on 24 pins:
  * two lanes that run Raspberry Pi PIO programs from private 256-word SRAM
@@ -17,13 +19,8 @@
  */
 `default_nettype none
 
-module tt_um_kairos_p4 #(
-    // what each lane has (see kairos_lane.v); the defaults are the chip as built
-    parameter NCELL    = 2,
-    parameter L0_LH    = 2, parameter L0_CRC = 1, parameter L0_EDGE = 1, parameter L0_SLOT = 1,
-    parameter L0_MANRX = 1, parameter L0_MATCH = 1,
-    parameter L1_LH    = 1, parameter L1_CRC = 0, parameter L1_EDGE = 0, parameter L1_SLOT = 0,
-    parameter L1_MANRX = 0, parameter L1_MATCH = 0
+module tt_um_kairos_p5 #(
+    parameter NCELL = 2                  // logic cells
 ) (
     input  wire [7:0] ui_in,
     output wire [7:0] uo_out,
@@ -65,11 +62,7 @@ module tt_um_kairos_p4 #(
       .bus_pre(bus_pre), .bus_pre_addr(bus_pre_addr), .busy(host_busy)
   );
 
-  kairos_core #(
-      .NCELL(NCELL),
-      .L0_LH(L0_LH), .L0_CRC(L0_CRC), .L0_EDGE(L0_EDGE), .L0_SLOT(L0_SLOT), .L0_MANRX(L0_MANRX), .L0_MATCH(L0_MATCH),
-      .L1_LH(L1_LH), .L1_CRC(L1_CRC), .L1_EDGE(L1_EDGE), .L1_SLOT(L1_SLOT), .L1_MANRX(L1_MANRX), .L1_MATCH(L1_MATCH)
-  ) u_core (
+  kairos_core #(.NCELL(NCELL)) u_core (
       .clk(clk), .rst_n(arst_n), .rst_nn(arst_nn),
       .ui_in(ui_in), .uio_in(uio_in),
       .uo_out(core_uo), .uio_out(uio_out), .uio_oe(uio_oe),

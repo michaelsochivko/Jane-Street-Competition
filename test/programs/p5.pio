@@ -1,0 +1,331 @@
+; Lane programs written for the P5 candidate (three identical lanes, each with its own 256-word
+; memory for program AND data). Model only. They use the extended class (ld/st/ldb/stb, logic,
+; shifts, li, call/ret), the event latches, the event vector and the resynchronising divider.
+
+; ---------------------------------------------------------------------------
+; SPI register device (mode 0) on ONE lane, no core. 128 one-byte registers in the lane's own
+; memory (words 224-255 = bytes 896-1023, register a at byte 896 + a).
+; Command byte {read, address[6:0]}, MSB first.
+;   read:  the registers from that address on come back in the bytes that follow, the first one
+;          in the byte right after the command (no dummy byte);
+;   write: the bytes that follow are stored from that address on.
+; The address counts up and wraps from 127 to 0. MISO is 0 during the command and during a write,
+; and is released while the chip is not selected.
+; CS_N = ui3, SCK = ui4, MOSI = ui5 (also the JMP pin), MISO = uio3. Lane at the full clock.
+;
+; Deselection: event latch 0 watches CS_N for a rising edge and takes the event vector, so the
+; program never polls CS_N: a deselect of any length that one clock edge samples aborts whatever
+; the lane is doing.
+; Read speed: the word holding the four candidate registers is loaded while the last two address
+; bits arrive; those two bits then only choose a shift (jmp pin), so the first reply bit is on the
+; pad about 7 clocks after the command's last rising SCK edge. The next register is loaded with
+; ldb while the current one is shifted out.
+.program spi_regs1
+.side_set 1 opt pindirs         ; side-set = the direction of MISO
+.pins in=ui5 out=uio3,1 set=uio3,1 side=uio3 jmp=ui5
+.shift in=left out=left
+.ev0 pin=ui3 edge=rise
+.evvec desel ev0
+.define CSN 19
+.define SCK 20
+.define REGW 224                ; first word of the register file
+.define REGB 896                ; its first byte
+desel:                          ; event vector: CS_N rose
+    jmp ev0 entry       side 0  ; release MISO, and read the latch: the vector can be taken again
+public entry:
+    wait 0 gpio CSN             ; selected
+    set pins, 0         side 1  ; drive MISO, value 0
+    mov isr, null
+    wait 1 gpio SCK             ; command bit 7
+    jmp pin rd                  ; MOSI = 1: read
+; ---- write ----------------------------------------------------------------
+    set x, 6
+wa: wait 0 gpio SCK
+    wait 1 gpio SCK
+    in pins, 1                  ; address bits 6..0
+    jmp x-- wa
+    mov y, isr
+    sub y, 1                    ; (every byte starts with y = y + 1)
+wb: wait 0 gpio SCK
+    wait 1 gpio SCK
+    in pins, 1                  ; data bit 7
+    add y, 1
+    wait 0 gpio SCK
+    wait 1 gpio SCK
+    in pins, 1                  ; data bit 6
+    and y, 127                  ; the address wraps from 127 to 0
+    set x, 5
+wl: wait 0 gpio SCK
+    wait 1 gpio SCK
+    in pins, 1                  ; data bits 5..0
+    jmp x-- wl
+    stb isr, [y+REGB]           ; store the byte (the low 8 bits of the ISR)
+    jmp wb
+; ---- read -----------------------------------------------------------------
+rd: set x, 4
+ra: wait 0 gpio SCK
+    wait 1 gpio SCK
+    in pins, 1                  ; address bits 6..2: the word index
+    jmp x-- ra
+    mov y, isr
+    ld x, [y+REGW]              ; the four candidate registers
+    wait 0 gpio SCK
+    wait 1 gpio SCK
+    in pins, 1                  ; address bit 1
+    jmp pin a1
+    shl x, 16
+a1: wait 0 gpio SCK
+    wait 1 gpio SCK             ; address bit 0: the command's last rising edge
+    in pins, 1
+    jmp pin a0
+    shl x, 8                    ; now the chosen register is in x[31:24]
+a0: mov pins, ::x               ; reply bit 7
+    wait 0 gpio SCK             ; the command's last falling edge
+    mov osr, x
+    out null, 1
+    wait 1 gpio SCK             ; the controller samples bit 7
+    wait 0 gpio SCK
+    out pins, 1                 ; bit 6
+    mov y, isr                  ; y = the address
+    add y, 1
+    jmp r5
+rb: wait 1 gpio SCK
+    wait 0 gpio SCK
+    out pins, 1                 ; bit 6
+    add y, 1
+r5: wait 1 gpio SCK
+    wait 0 gpio SCK
+    out pins, 1                 ; bit 5
+    and y, 127
+    wait 1 gpio SCK
+    wait 0 gpio SCK
+    out pins, 1                 ; bit 4
+    ldb x, [y+REGB]             ; the next register
+    wait 1 gpio SCK
+    wait 0 gpio SCK
+    out pins, 1                 ; bit 3
+    shl x, 24
+    wait 1 gpio SCK
+    wait 0 gpio SCK
+    out pins, 1                 ; bit 2
+    wait 1 gpio SCK
+    wait 0 gpio SCK
+    out pins, 1                 ; bit 1
+    wait 1 gpio SCK
+    wait 0 gpio SCK
+    out pins, 1                 ; bit 0
+    wait 1 gpio SCK
+    wait 0 gpio SCK
+    mov pins, ::x               ; bit 7 of the next register
+    mov osr, x
+    out null, 1
+    jmp rb
+
+; ---------------------------------------------------------------------------
+; UART receiver for back-to-back frames (8N1, LSB first). RX = IN pin 0. Eight ticks per bit
+; (clock divider = clock / (8 x baud)). Each byte is pushed in bits 31:24 of an RX word.
+; Unlike Raspberry Pi's uart_rx it does not spend the stop bit in the program: after the eighth
+; data bit (sampled 8.5 bit times after the start edge) it only waits for the line to be high
+; and is back at the start-edge wait 8.75 bit times after the start edge, so a sender that is
+; faster than the receiver does not overrun it in a burst. It does not check the stop bit.
+; With `.resync ... mode=track` every edge of RX restarts the tick phase: the start edge is
+; taken with one clock of uncertainty instead of one tick, and data edges re-centre the samples.
+.program uart_rx_burst
+.shift in=right autopush=8
+.fifo rx
+.wrap_target
+    wait 0 pin 0                ; start edge
+    set x, 6            [10]
+bl: in pins, 1                  ; data bits 0..6 at 1.5, 2.5 ... 7.5 bit times
+    jmp x-- bl          [6]
+    in pins, 1                  ; data bit 7 at 8.5 bit times; the byte is pushed
+    wait 1 pin 0                ; stop bit (or the end of a 0 bit)
+.wrap
+
+; ---------------------------------------------------------------------------
+; I2C target that behaves like a small EEPROM, on ONE lane, no core: 7-bit address 0x50, 256 bytes
+; in the lane's own memory (words 192-255 = bytes 768-1023), a one-byte address pointer.
+;   write: START, address+W, pointer, data... (stored from the pointer on, the pointer counts up)
+;   read:  START, address+R, data... from the pointer on, until the controller does not acknowledge
+; SDA = uio0 (IN, OUT, SET and JMP pin, and the pin of event latch 0), SCL = the next pin (IN pin 1).
+; Both open drain: the pin value stays 0 and
+; the direction bit pulls the line low (1) or lets it go (0). Lane at the full clock.
+; START is found with event latch 0 (a falling edge of SDA): the latch is read (cleared) just after
+; SCL rises and looked at when SCL falls, so only a fall of SDA while SCL was high counts.
+; A STOP needs no code: the lane then waits inside a bit for a clock that does not come, and the
+; next START takes it out. Y is the address pointer, X and the shift registers are scratch.
+.program i2c_eeprom
+.pins in=uio0 out=uio0,1 set=uio0,1 jmp=uio0
+.shift in=left out=left
+.ev0 pin=uio0 edge=fall
+.define ADDR7 0x50
+.define MEMB 768                ; first byte of the data
+idle:
+    set pindirs, 0              ; let SDA go
+i1: wait 1 pin 1   
+    jmp ev0 i2                  ; forget what SDA did while SCL was low
+i2: wait 0 pin 1   
+    jmp ev0 start               ; SDA fell while SCL was high: START
+    jmp i1
+start:
+    set pindirs, 0
+    call rbyte                  ; the address byte
+    mov x, isr
+    shr x, 1
+    xor x, ADDR7
+    jmp !x mine
+    jmp idle                    ; somebody else's address
+mine:
+    call ack
+    mov x, isr
+    and x, 1
+    jmp !x wr
+; ---- read: send bytes from the pointer until the controller answers with 1 (no acknowledge)
+rd: ldb x, [y+MEMB]
+    shl x, 24
+    mov osr, !x                 ; direction bit = not data bit; first bit in OSR bit 31
+    add y, 1
+    and y, 255
+    set x, 7
+tb: out pindirs, 1              ; a data bit (SCL is low)
+    wait 1 pin 1   
+    wait 0 pin 1   
+    jmp x-- tb
+    set pindirs, 0              ; let SDA go for the controller's answer
+    wait 1 pin 1   
+    jmp pin idle                ; 1: no acknowledge, the read is over
+    wait 0 pin 1   
+    jmp rd
+; ---- write: the first byte is the pointer, the others are stored
+wr: call rbyte
+    mov y, isr
+    call ack
+wd: call rbyte
+    stb isr, [y+MEMB]
+    add y, 1
+    and y, 255
+    call ack
+    jmp wd
+; ---- subroutines
+rbyte:                          ; eight bits into the ISR; a START inside goes to `start`
+    mov isr, null
+    set x, 7
+r1: wait 1 pin 1   
+    jmp ev0 r2                  ; forget what SDA did while SCL was low
+r2: in pins, 1
+    wait 0 pin 1   
+    jmp ev0 start
+    jmp x-- r1
+    ret
+ack:                            ; pull SDA low for the ninth clock
+    set pindirs, 1
+    wait 1 pin 1   
+    wait 0 pin 1   
+    set pindirs, 0
+    ret
+
+; ---------------------------------------------------------------------------
+; CAN 2.0A receiver that acknowledges, on ONE lane. RX = ui4 (IN pin 0), TX = uo0 (1 = recessive;
+; the host sets it high before the start). Five ticks per bit (500 kbit/s: divider 20, 1 Mbit/s: 10),
+; a bit is sampled at its fourth tick.
+; The line coder removes the stuff bits (run of 5, CAN rule); the CRC unit of the helper bank
+; (the lane must own it) runs CRC-15 over SOF ... CRC, so a good frame leaves it at 0. Bit timing
+; follows the sender with the resynchronising divider on both edges of RX:
+;   mode=track   (the RTL's rule, an edge = a tick at once): set the divider about 2% SLOW, so that
+;                every edge comes a little before the lane's own bit boundary and pulls it in;
+;   mode=trackx  (model-only rule): the nominal divider.
+; Output: the unstuffed bits from SOF to the end of the CRC as RX words (32 bits each, first bit in
+; bit 31; the last word holds the remaining bits, right-aligned), then a word of ones if the frame
+; was acknowledged. The ACK slot is driven dominant only after a good CRC.
+; Not done: error frames, overload frames, remote frames with DLC > 8, the stop of a frame on a
+; stuff error (such a frame fails its CRC and is not acknowledged). The lane looks for bus idle
+; (9 recessive bits) before every frame.
+.program can_rx_ack
+.pins in=ui4 set=uo0,1 out=uo0,1
+.shift in=left autopush=32
+.fifo rx
+.coder run=5 mode=equal
+.crc width=15 poly=0x4599 check=0
+.timeout ticks=44 vector=armed
+.resync pin=ui4 edge=both mode=track
+idle:
+    wait 0 pin 0 timeout        ; a dominant bit restarts the count; 45 recessive ticks go to `armed`
+    jmp idle
+armed:
+    mov crc, null
+    mov coder, null
+    mov isr, null
+    wait 0 pin 0                ; start of frame: tick 0 of its bit
+    set x, 17                   ; tick 1
+    set y, 14                   ; tick 2
+h:  in pins, 1 stuff crc        ; tick 3: SOF, 11 identifier bits, RTR, IDE, r0, 3 bits of DLC
+    jmp stuffdue hs             ; tick 4
+hx: jmp x-- h2                  ; tick 0
+    nop                 [1]     ; ticks 1, 2
+    in pins, 1 stuff crc        ; the last bit of DLC
+    jmp stuffdue ls
+lx: mov x, isr                  ; tick 0
+    and x, 15                   ; tick 1: DLC
+    jmp !x c                    ; tick 2: no data
+    in pins, 1 stuff crc        ; the first data bit
+    jmp stuffdue fs
+fx: shl x, 3                    ; tick 0
+    sub x, 2                    ; tick 1: 8 x DLC - 2 (the loop takes x + 1 bits)
+    nop                         ; tick 2
+d:  in pins, 1 stuff crc        ; the other data bits
+    jmp stuffdue ds
+dx: jmp x-- d2
+    nop                 [1]
+c:  in pins, 1 stuff crc        ; 15 CRC bits
+    jmp stuffdue cs
+cx: jmp y-- c2
+    push noblock                ; tick 1 of the CRC delimiter: the bits not yet pushed
+    jmp crcok good              ; tick 2
+    jmp idle                    ; a bad CRC: no acknowledge
+good:
+    nop                 [1]     ; ticks 3, 4
+    set pins, 0         [4]     ; the ACK slot: dominant
+    set pins, 1
+    mov isr, ~null
+    push noblock                ; "acknowledged"
+    jmp idle
+h2: jmp h               [1]
+d2: jmp d               [1]
+c2: jmp c               [1]
+hs: nop                 [2]     ; a stuff bit: take it at its fourth tick; it is checked and dropped
+    in pins, 1 stuff
+    jmp hx
+ls: nop                 [2]
+    in pins, 1 stuff
+    jmp lx
+fs: nop                 [2]
+    in pins, 1 stuff
+    jmp fx
+ds: nop                 [2]
+    in pins, 1 stuff
+    jmp dx
+cs: nop                 [2]
+    in pins, 1 stuff
+    jmp cx
+
+; ---------------------------------------------------------------------------
+; UART transmitter that sends a text from the lane's own memory, for ever, with no FIFO, no core
+; and no host: 8N1, eight ticks per bit (divider = clock / (8 x baud)). The text is a string of
+; bytes ending with a zero byte, from byte TEXTB (word 128) on. TX = OUT pin 0 and side-set pin.
+; Every bit is exactly eight ticks long; the stop bit is spent fetching the next character.
+.program uart_tx_mem
+.side_set 1 opt
+.shift out=right
+.define TEXTB 512
+again:
+    li y, 0             side 1
+next:
+    ldb osr, [y+TEXTB]          ; the next character (two ticks)
+    mov x, osr
+    jmp !x again                ; the zero byte: start again (the line stays idle for a few ticks more)
+    add y, 1
+    set x, 7            side 0 [7]      ; start bit
+bit:
+    out pins, 1                 ; data bits, least significant first
+    jmp x-- bit         [6]
+    jmp next            side 1 [2]      ; stop bit: 3 ticks here + 5 ticks of the fetch above

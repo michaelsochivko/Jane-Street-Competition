@@ -1,3 +1,5 @@
+// Kairos P5, chip A (layout feasibility trial). Black boxes of the IHP SRAM macros, unchanged from P4.
+// Made by lean_lane_rtl/scripts/mk_chip.py from entry_p4/src; edit those, not this file.
 /*
  * Black-box declarations of the IHP SRAM macros, for synthesis and linting.
  * Layout comes from the PDK (MACROS in src/config.json). Simulation uses IHP's
